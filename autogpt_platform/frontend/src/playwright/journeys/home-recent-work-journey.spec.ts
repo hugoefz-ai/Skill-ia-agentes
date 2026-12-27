@@ -1,3 +1,4 @@
+import type { Locator } from "@playwright/test";
 import { randomBytes } from "crypto";
 import { expect, test as journeyTest } from "./fixtures";
 import {
@@ -204,21 +205,20 @@ test.describe("Home recent work journey", () => {
 
       const card = await openHome(page);
       await expect(
-        card.getByText(schedule.name, { exact: true }),
-        "Home should list the schedule",
+        itemRows(card, schedule.name),
+        "Home should list the schedule once",
+      ).toHaveCount(1);
+      await expect(
+        itemRows(card, schedule.name),
+        "Home should show the schedule's row",
       ).toBeVisible();
       const listedBy = await groupsListing(card, workflow, schedule.name);
       observe(testInfo, `Home lists the schedule in ${listedBy.join(", ")}`);
       await deleteSchedule(page, schedule.id);
       expect(
-        [["the workflow"], ["Otto"]],
-        "Home should list the schedule once, under its workflow or, as #17360 does, under Otto",
-      ).toContainEqual(listedBy);
-      const pinned = pinKnownFailure(
-        "#17360: Home credits a schedule made in the Library to Otto",
-        "Home should list the schedule under its workflow",
-      );
-      expect(listedBy, pinned).toEqual(["the workflow"]);
+        listedBy,
+        "Home should list the schedule once, under its workflow",
+      ).toEqual(["the workflow"]);
     },
   );
 
@@ -237,21 +237,23 @@ test.describe("Home recent work journey", () => {
       await waitForHomeToList(page, schedule);
       const before = await openHome(page);
       await expect(
-        before.getByText(schedule.name, { exact: true }),
+        itemRows(before, schedule.name),
         "Home should list the schedule before it is deleted",
+      ).toHaveCount(1);
+      await expect(
+        itemRows(before, schedule.name),
+        "Home should show the schedule's row before it is deleted",
       ).toBeVisible();
 
       await deleteScheduleInLibrary(page, workflow, schedule);
 
-      const pinned = pinKnownFailure(
-        "#17360: Home keeps listing a schedule after it is deleted",
+      // The page reads its dashboard once a minute, so wait on the dashboard
+      // itself, then load the card that shows it.
+      await waitForHomeToDrop(
+        page,
+        schedule,
         "Home should no longer list the deleted schedule",
       );
-      // The page reads its dashboard once a minute, so wait on the dashboard
-      // itself, then load the card that shows it. Only a dashboard that still
-      // lists the schedule is the pinned bug: a card that shows a schedule its
-      // dashboard dropped would be a new one.
-      await waitForHomeToDrop(page, schedule, pinned);
       const after = await openHome(page);
       await expect(
         after.getByText(schedule.name, { exact: true }),
@@ -260,6 +262,15 @@ test.describe("Home recent work journey", () => {
     },
   );
 });
+
+/** The card's item rows titled `title`. Until a builder workflow is named on
+ * Home (#17357), the group that lists a schedule can take the schedule's name,
+ * so its header link is left out. */
+function itemRows(card: Locator, title: string) {
+  return card.locator(
+    `xpath=.//p[not(ancestor::a)][normalize-space(.)=${JSON.stringify(title)}]`,
+  );
+}
 
 function uniqueStamp() {
   return `${Date.now()}-${randomBytes(3).toString("hex")}`;

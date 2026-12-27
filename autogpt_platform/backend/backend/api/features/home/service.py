@@ -37,6 +37,7 @@ from backend.util.timezone_utils import get_user_timezone_or_utc
 
 from .compose import compose_home_dashboard
 from .models import HomeDashboardResponse
+from .recent_work import scheduled_graph_id
 
 logger = logging.getLogger(__name__)
 settings = Settings()
@@ -44,6 +45,8 @@ settings = Settings()
 _EXECUTION_LIMIT = 300
 _REVIEW_LIMIT = 100
 _WORK_EVENT_LIMIT = 200
+# Point reads per Home load for schedules missing from the active list.
+_MAX_SCHEDULE_LOOKUPS = 20
 # Enough of a user id to correlate log lines for one user without writing the
 # whole identifier into logs that are retained and widely readable.
 _LOG_ID_CHARS = 12
@@ -85,6 +88,12 @@ async def build_home_dashboard(
     graph_ids = list(
         {execution.graph_id for execution in data.executions}
         | {review.graph_id for review in data.reviews if review.graph_id}
+        # A schedule's own workflow names its Recent work group.
+        | {
+            graph_id
+            for event in data.work_events
+            if (graph_id := scheduled_graph_id(event, organization_id))
+        }
     )
     work_session_ids = list(
         {event.session_id for event in data.work_events if event.session_id}
@@ -125,6 +134,7 @@ async def build_home_dashboard(
         session_titles=session_titles,
         paused_chats=data.paused_chats,
         schedules_unavailable=data.schedules_unavailable,
+        organization_id=organization_id,
     )
 
 
@@ -299,6 +309,12 @@ async def _load_home_source_data(
     await asyncio.gather(*started)
     user = user_task.result()
     schedules = schedules_task.result()
+    work_events = await _without_deleted_schedules(
+        user_id=user_id,
+        organization_id=organization_id,
+        events=work_events_task.result(),
+        schedules=schedules,
+    )
     return HomeSourceData(
         experts=experts_task.result(),
         executions=executions_task.result(),
@@ -308,7 +324,7 @@ async def _load_home_source_data(
         schedules_unavailable=schedules is None,
         credits_balance=credits_task.result(),
         questions=questions_task.result(),
-        work_events=work_events_task.result(),
+        work_events=work_events,
         paused_chats=paused_chats_task.result(),
         timezone_name=get_user_timezone_or_utc(user.timezone if user else None),
     )
@@ -338,6 +354,103 @@ async def _get_schedules(
             "Home could not load schedules for user %s", user_id[:_LOG_ID_CHARS]
         )
         return None
+
+
+async def _without_deleted_schedules(
+    *,
+    user_id: str,
+    organization_id: str | None,
+    events: list[activity_db.ActivityEvent],
+    schedules: list[GraphExecutionJobInfo | CopilotTurnJobInfo] | None,
+) -> list[activity_db.ActivityEvent]:
+    """Drop the ``schedule.created`` rows of workflow schedules that were
+    deleted since. Deleting one writes no row, so the log alone can't tell.
+
+    Only rows this Home's schedule read can see are judged: a schedule made
+    in another workspace is missing from that read without being deleted.
+    Home reads active schedules only, so a row whose schedule isn't among
+    them is looked up by its id, paused ones included. A point read neither
+    scans the jobstore nor restores parked jobs, as a paused listing would.
+    A missing or replaced job drops a row; a read that fails or times out, or a job
+    the scheduler can't read, keeps it: a deleted schedule listed a while
+    longer beats a live one hidden.
+    """
+    if schedules is None:
+        return events
+
+    def event_key(event: activity_db.ActivityEvent) -> tuple[str, str] | None:
+        # Another organization's row is Otto's on this Home and missing from
+        # its schedule read without being deleted, so it is never judged here.
+        graph_id = scheduled_graph_id(event, organization_id)
+        if not event.schedule_id or not graph_id:
+            return None
+        # A caller can reuse a deleted job's ID for another workflow. A
+        # schedule's graph, unlike its name or timing, never changes in place.
+        return event.schedule_id, graph_id
+
+    known = _graph_schedule_ids(schedules)
+    # Events arrive newest-first; keep that order so the lookups go to the
+    # rows nearest the top of the feed.
+    missing = list(
+        dict.fromkeys(
+            key
+            for event in events
+            if (key := event_key(event)) is not None and key not in known
+        )
+    )
+    if not missing:
+        return events
+    # Rows past the cap stay, unchecked, rather than cost each Home load more.
+    checked = missing[:_MAX_SCHEDULE_LOOKUPS]
+    found = await asyncio.gather(
+        *(
+            _schedule_exists(
+                schedule_id=schedule_id, graph_id=graph_id, user_id=user_id
+            )
+            for schedule_id, graph_id in checked
+        )
+    )
+    if None in found:
+        logger.warning(
+            "Home could not check every schedule for user %s",
+            user_id[:_LOG_ID_CHARS],
+        )
+    deleted = {key for key, exists in zip(checked, found) if exists is False}
+    if not deleted:
+        return events
+    return [event for event in events if event_key(event) not in deleted]
+
+
+async def _schedule_exists(
+    *, schedule_id: str, graph_id: str, user_id: str
+) -> bool | None:
+    """Whether the schedule is still stored, paused or not; None when the
+    scheduler can't say. Each lookup has its own deadline, so one slow
+    lookup leaves the others' answers. Only an absent job or a job the
+    owner recreated for a different workflow drops the row."""
+    try:
+        return await asyncio.wait_for(
+            get_scheduler_client().execution_schedule_exists(
+                schedule_id=schedule_id, graph_id=graph_id, user_id=user_id
+            ),
+            timeout=settings.config.schedule_read_timeout_seconds,
+        )
+    except Exception:
+        return None
+
+
+def _graph_schedule_ids(
+    schedules: list[GraphExecutionJobInfo | CopilotTurnJobInfo],
+) -> set[tuple[str, str]]:
+    # A job is stored under its schedule id; legacy jobs carry none in their
+    # kwargs but also never recorded a ``schedule.created`` row.
+    return {
+        (schedule_id, schedule.graph_id)
+        for schedule in schedules
+        if isinstance(schedule, GraphExecutionJobInfo)
+        for schedule_id in (schedule.id, schedule.schedule_id)
+        if schedule_id
+    }
 
 
 async def _get_paused_chats(
