@@ -12,7 +12,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { validateSchedule } from "../../../../modals/ScheduleAgentModal/components/ModalScheduleSection/helpers";
 import {
-  buildCron,
+  cronToSave,
   DAY_ITEMS,
   type EditScheduleForm,
   formFromSchedule,
@@ -36,6 +36,9 @@ export function useEditScheduleModal(
   const { toast } = useToast();
   const [isOpen, setIsOpen] = useState(false);
   const [form, setForm] = useState(() => formFromSchedule(schedule));
+  // Whether the user set the timing since the dialog opened, so a save sends
+  // it only then.
+  const [timingEdited, setTimingEdited] = useState(false);
   const [errors, setErrors] = useState<FormErrors>({});
   const scheduleKeys = useEditScheduleKeys({ agent, schedule, isOpen });
 
@@ -43,11 +46,17 @@ export function useEditScheduleModal(
     setForm((current) => ({ ...current, ...fields }));
   }
 
+  function updateTiming(fields: Partial<EditScheduleForm>) {
+    update(fields);
+    setTimingEdited(true);
+  }
+
   // The dialog stays mounted while the selected schedule changes, so the form
   // reloads from whichever schedule is current each time it opens.
   function handleOpenChange(open: boolean) {
     if (open) {
       setForm(formFromSchedule(schedule));
+      setTimingEdited(false);
       setErrors({});
       scheduleKeys.start();
     }
@@ -98,11 +107,12 @@ export function useEditScheduleModal(
     if (keysError) errorsNow.keys = keysError;
     setErrors(errorsNow);
     if (Object.keys(errorsNow).length > 0) return;
+    const cron = cronToSave(form, timingEdited);
     updateSchedule({
       scheduleId: schedule.id,
       data: {
         name: form.name,
-        ...(form.canEditTiming ? { cron: buildCron(form) } : {}),
+        ...(cron ? { cron } : {}),
         ...(credentials ? { credentials } : {}),
       },
     });
@@ -116,11 +126,11 @@ export function useEditScheduleModal(
     canEditTiming: form.canEditTiming,
     recurrenceLabel: safeHumanizeCronExpression(schedule.cron),
     repeat: form.repeat,
-    setRepeat: (repeat: string) => update({ repeat }),
+    setRepeat: (repeat: string) => updateTiming({ repeat }),
     selectedDays: form.selectedDays,
-    setSelectedDays: (selectedDays: string[]) => update({ selectedDays }),
+    setSelectedDays: (selectedDays: string[]) => updateTiming({ selectedDays }),
     time: form.time,
-    setTime: (time: string) => update({ time }),
+    setTime: (time: string) => updateTiming({ time }),
     errors,
     repeatOptions: REPEAT_OPTIONS,
     dayItems: DAY_ITEMS,
