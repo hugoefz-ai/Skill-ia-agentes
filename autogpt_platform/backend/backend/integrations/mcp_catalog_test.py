@@ -517,6 +517,48 @@ def test_launchdarkly_is_connected_through_its_plain_hosted_url():
     assert "?" not in (entry.mcp_server.server_url or "")
 
 
+def test_dial_messages_calls_and_purchases_are_irreversible():
+    effects = get_mcp_effect_maps()["mcp_dial"]
+    for tool in (
+        "send_message",
+        "reply_to_message",
+        "create_group",
+        "request_location",
+        "place_call",
+        "purchase_number",
+        "delete_webhook",
+    ):
+        assert tool in effects.irreversible
+    assert "list_messages" in effects.read
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [
+        # Who can call the number, and where its calls go.
+        "create_policy",
+        "update_policy",
+        "add_policy_entries",
+        "remove_policy_entries",
+        "set_number_properties",
+        # Who runs a group chat.
+        "promote_group_participants",
+        "demote_group_participants",
+        # Reveals a signing secret.
+        "get_webhook_secret",
+    ],
+)
+def test_dial_access_changes_and_secrets_ask_first(tool: str):
+    url = "https://getdial.ai/mcp"
+    assert needs_review(tool, catalog_server=True, server_url=url)
+
+
+def test_dial_is_connected_through_oauth_at_its_hosted_url():
+    entry = get_mcp_catalog_entry_for_url("https://getdial.ai/mcp")
+    assert entry is not None and entry.name == "mcp_dial"
+    assert entry.mcp_server.auth_methods == ["oauth"]
+
+
 @pytest.mark.parametrize(
     "name",
     [
@@ -1214,6 +1256,7 @@ SMALL_BUSINESS_SERVERS = [
     "mcp_cal_com",
     "mcp_databox",
     "mcp_deel",
+    "mcp_dial",
     "mcp_drata",
     "mcp_evernote",
     "mcp_fieldcamp",
@@ -1643,6 +1686,10 @@ def test_a_tool_cannot_carry_two_effects():
         ("https://mcp.launchdarkly.com/mcp", "toggle-flag", "external"),
         ("https://mcp.launchdarkly.com/mcp", "delete-flag", "irreversible"),
         ("https://mcp.launchdarkly.com/mcp", "not_published", None),
+        ("https://getdial.ai/mcp", "list_messages", "read"),
+        ("https://getdial.ai/mcp", "start_typing", "external"),
+        ("https://getdial.ai/mcp", "place_call", "irreversible"),
+        ("https://getdial.ai/mcp", "not_published", None),
         ("https://mcp.monid.ai/v1", "monid_discover", "read"),
         ("https://mcp.monid.ai/v1", "monid_topup", "external"),
         ("https://mcp.monid.ai/v1", "monid_run", "irreversible"),
