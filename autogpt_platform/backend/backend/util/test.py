@@ -11,7 +11,7 @@ from autogpt_libs.auth import get_user_id
 
 from backend.api.rest_api import AgentServer
 from backend.blocks._base import Block, BlockSchema
-from backend.data import db, redis_client
+from backend.data import api_activity, db, redis_client
 from backend.data.block import initialize_blocks
 from backend.data.db_manager import DatabaseManager
 from backend.data.execution import (
@@ -28,6 +28,28 @@ from backend.util.process import AppProcess
 from backend.util.service_e2e_test_support import START_SECONDS, until
 
 log = logging.getLogger(__name__)
+
+
+_STOP_WRITING_SECONDS = 10.0
+
+
+async def _stop_writing_request_counts() -> None:
+    """End the task that writes the API's request counts to Redis every few
+    seconds. A write after Redis is disconnected opens a client of its own,
+    and on Python 3.11 the loop's end can leave that one open."""
+    flusher = api_activity._tally._flusher
+    if flusher is None or flusher.get_loop() is not asyncio.get_running_loop():
+        return
+    # Python 3.11 can drop a cancel that comes just as a write ends, and the task
+    # goes on. The second one waits, not to cut off what the first one ends.
+    for _ in range(2):
+        flusher.cancel()
+        await asyncio.wait({flusher}, timeout=_STOP_WRITING_SECONDS)
+    if not flusher.done():
+        log.warning(
+            "The task writing API request counts did not stop; it may open a "
+            "Redis client after the disconnect and leave it open"
+        )
 
 
 class SpinTestServer:
@@ -72,6 +94,7 @@ class SpinTestServer:
         try:
             try:
                 try:
+                    await _stop_writing_request_counts()
                     await redis_client.disconnect_async()
                 finally:
                     await db.disconnect()
