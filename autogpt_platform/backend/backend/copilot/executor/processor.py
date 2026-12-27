@@ -90,6 +90,7 @@ from backend.copilot.tools.agent_browser import (
 from backend.copilot.trial_cost_context import trial_cost_context
 from backend.copilot.trial_reads import SharedTrialReads, trial_reads_shared
 from backend.copilot.turn_pause import TurnPause, pause_from_part
+from backend.copilot.turn_save import StoppedTurnRefresh, TurnSaveTracker
 from backend.copilot.turn_tracing import (
     MODEL_OUTPUT_CHUNKS,
     TurnTrace,
@@ -930,6 +931,8 @@ class CoPilotProcessor:
         last_refresh = time.monotonic()
         refresh_interval = 30.0  # Refresh lock every 30 seconds
         error_msg = None
+        save_tracker: TurnSaveTracker | None = None
+        stopped_refresh: StoppedTurnRefresh | None = None
         # Re-published with the error: the client keys its dialogs on the code.
         error_code: str | None = None
         credential_lease = None
@@ -1319,6 +1322,29 @@ class CoPilotProcessor:
             set_turn_span(entry.turn_id)
             set_turn_credential_pins(entry.credential_pins)
             turn.engine_started(engine)
+
+            async def publish_stopped_refresh() -> bool:
+                # Every send path waits for a marker the first attempt missed,
+                # so a reader told the turn is saved finds it marked.
+                if stopped_reply is not None:
+                    await stopped_reply.retry_missed_marker()
+                return await stream_registry.notify_stopped_turn_saved(
+                    entry.session_id, entry.turn_id
+                )
+
+            turn_refresh = StoppedTurnRefresh(publish_stopped_refresh)
+            stopped_refresh = turn_refresh
+
+            async def on_turn_saved() -> None:
+                # Stop's timeout can close the turn while the engine is still
+                # saving. Only the final write knows when its rows are readable.
+                if cancel.is_set():
+                    # The marker step can miss the lock this save held.
+                    if stopped_reply is not None:
+                        await stopped_reply.retry_missed_marker()
+                    await turn_refresh.on_saved()
+
+            save_tracker = TurnSaveTracker(on_turn_saved)
             raw_stream = stream_fn(
                 session_id=entry.session_id,
                 message=entry.message or None,
@@ -1335,9 +1361,12 @@ class CoPilotProcessor:
                 team_id=session.team_id,
                 credential_lease=credential_lease,
                 session=session,
+                on_turn_saved=save_tracker,
             )
             if engine in ("sdk", "baseline"):
                 stopped_reply = StoppedReply(session, entry.turn_id)
+                # Its marker write comes after the engine's save.
+                turn_refresh.hold()
             # Surround the driver stream with a silence watchdog so the
             # FE shows escalating ``StreamStatus`` messages during long
             # silent gaps (deep thinking, slow tool execution, inter-tool
@@ -1428,6 +1457,14 @@ class CoPilotProcessor:
             try:
                 if stopped_reply is not None and cancel.is_set():
                     await deferred.finish(stopped_reply.save_marker())
+                if stopped_refresh is not None:
+                    try:
+                        await deferred.finish(stopped_refresh.release())
+                    except Exception as refresh_err:
+                        log.warning(
+                            f"Failed to refresh readers of a stopped turn: "
+                            f"{refresh_err}"
+                        )
                 if credential_lease is not None:
                     try:
                         await deferred.finish(credential_lease.release())
@@ -1449,8 +1486,12 @@ class CoPilotProcessor:
                     await deferred.finish(finish_background_execution(entry, error_msg))
                 except Exception as finish_err:
                     log.error(f"Failed to save background completion: {finish_err}")
+                turn_saved = save_tracker is not None and save_tracker.saved
+                if stopped_refresh is not None:
+                    stopped_refresh.report(turn_saved)
+                completion_sent = False
                 try:
-                    await deferred.finish(
+                    completion_sent = await deferred.finish(
                         stream_registry.mark_session_completed(
                             entry.session_id,
                             error_message=error_msg,
@@ -1463,11 +1504,33 @@ class CoPilotProcessor:
                             # A turn that failed before its session loaded
                             # has only the entry to go by.
                             turn_origin=turn.origin or turn_origin(entry),
+                            turn_saved=turn_saved,
                         )
                     )
                 except Exception as mark_err:
                     log.error(f"Failed to mark session completed: {mark_err}")
                 finally:
+                    # A completion that went out carries the flag. One that
+                    # did not (Stop's timeout had already failed the turn)
+                    # told nobody, so the refresh still has to.
+                    if stopped_refresh is not None and completion_sent is not True:
+                        stopped_refresh.report(False)
+                    # A save that landed after the completion read its flag
+                    # found the turn still running, so nothing went out yet.
+                    if (
+                        stopped_refresh is not None
+                        and save_tracker is not None
+                        and cancel.is_set()
+                    ):
+                        try:
+                            await deferred.finish(
+                                stopped_refresh.after_completion(save_tracker.saved)
+                            )
+                        except Exception as refresh_err:
+                            log.warning(
+                                f"Failed to refresh readers of a stopped turn: "
+                                f"{refresh_err}"
+                            )
                     try:
                         # After the turn is marked done, so the owner never
                         # waits on it: counts the run toward its schedule's

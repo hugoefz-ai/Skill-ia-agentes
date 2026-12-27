@@ -1,7 +1,7 @@
 import { useBackendAPI } from "@/lib/autogpt-server-api/context";
-import type { WebSocketNotification } from "@/lib/autogpt-server-api/types";
 import { useEffect } from "react";
 
+import { StoppedTurnRecovery } from "./stoppedTurnRecovery";
 import type { TurnRuntime } from "./stream/turnRuntime";
 
 /**
@@ -9,8 +9,9 @@ import type { TurnRuntime } from "./stream/turnRuntime";
  * tab never streams. The server says over the live connection when any turn
  * in the chat ends, so an idle chat reads itself again then, and once that
  * connection is back, since an end said while it was down is not said again.
- * It only listens: something else in the app has to open the live
- * connection, and without it the push never comes.
+ * After a Stop, it keeps reading until the stopped turn's saved rows are
+ * read (`StoppedTurnRecovery`). It only listens: something else in the app
+ * has to open the live connection, and without it the push never comes.
  */
 export function useRereadOnTurnEnd(runtime: TurnRuntime | null) {
   const api = useBackendAPI();
@@ -18,25 +19,16 @@ export function useRereadOnTurnEnd(runtime: TurnRuntime | null) {
   useEffect(() => {
     if (!runtime) return;
     const chat = runtime;
-    function onNotification(notification: WebSocketNotification) {
-      if (endsTurnIn(notification, chat.sessionId)) chat.rereadIfIdle();
-    }
+    const recovery = new StoppedTurnRecovery(chat);
     const detachMessage = api.onWebSocketMessage(
       "notification",
-      onNotification,
+      (notification) => recovery.onNotification(notification),
     );
     const detachReconnect = api.onWebSocketReconnect(() => chat.rereadIfIdle());
     return () => {
+      recovery.dispose();
       detachMessage();
       detachReconnect();
     };
   }, [api, runtime]);
-}
-
-function endsTurnIn(notification: WebSocketNotification, sessionId: string) {
-  return (
-    notification.type === "copilot_completion" &&
-    notification.event === "session_completed" &&
-    (notification as Record<string, unknown>).session_id === sessionId
-  );
 }

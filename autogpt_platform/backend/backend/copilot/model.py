@@ -36,6 +36,7 @@ from prisma.models import ChatSession as PrismaChatSession
 from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 from backend.api.features.orgs.rollout import team_expert_chats_enabled
+from backend.copilot.turn_save import TurnSaveTracker, write_then_notify
 from backend.data import ownership
 from backend.data.db_accessors import (
     LiveResourceAccessRevoked,
@@ -1469,6 +1470,7 @@ async def upsert_chat_session(
     session: ChatSession,
     *,
     persist_tenancy: bool = False,
+    on_db_saved: TurnSaveTracker | None = None,
 ) -> ChatSession:
     """Update a chat session in both cache and database.
 
@@ -1504,6 +1506,7 @@ async def upsert_chat_session(
                 existing_message_count,
                 skip_existence_check=existing_message_count > 0,
                 persist_tenancy=persist_tenancy,
+                on_db_saved=on_db_saved,
             )
         except ChatDeletedError:
             logger.warning(f"Not saving session {session.session_id}: it was deleted")
@@ -1585,6 +1588,9 @@ async def upsert_chat_session(
         except Exception as e:
             # If DB succeeded but cache failed, raise cache error
             if db_error is None:
+                # The cached copy predates this save; a later read under the
+                # lock must not write it back over the rows just saved.
+                await invalidate_session_cache(session.session_id)
                 raise RedisError(
                     f"Failed to persist chat session {session.session_id} to Redis: {e}"
                 ) from e
@@ -1637,6 +1643,7 @@ async def _save_session_to_db(
     *,
     skip_existence_check: bool = False,
     persist_tenancy: bool = False,
+    on_db_saved: TurnSaveTracker | None = None,
 ) -> None:
     """Save or update a chat session in the database.
 
@@ -1645,6 +1652,25 @@ async def _save_session_to_db(
             and assume the session row already exists.  Saves one DB round trip
             for incremental saves during streaming.
     """
+    await write_then_notify(
+        _write_session_rows(
+            session,
+            existing_message_count,
+            skip_existence_check=skip_existence_check,
+            persist_tenancy=persist_tenancy,
+        ),
+        on_db_saved,
+        backfill=lambda: _backfill_session_messages(session),
+    )
+
+
+async def _write_session_rows(
+    session: ChatSession,
+    existing_message_count: int,
+    *,
+    skip_existence_check: bool,
+    persist_tenancy: bool,
+) -> None:
     db = chat_db()
 
     if not skip_existence_check:
@@ -1767,6 +1793,9 @@ async def _save_session_to_db(
             msg.tool_calls_pending_save = False
             msg.stamps_pending_save = False
 
+
+async def _backfill_session_messages(session: ChatSession) -> None:
+    db = chat_db()
     # Back-fill tool_calls onto rows that were flushed before their
     # tool_use blocks arrived (see ChatMessage.tool_calls_pending_save).
     # Save-ordering invariant: this only repairs the row if a save runs
@@ -1966,24 +1995,29 @@ async def append_and_save_message(
 
 async def extend_saved_session(
     session_id: str, extend: Callable[[ChatSession], Awaitable[None]]
-) -> None:
+) -> bool:
     """Save the messages *extend* appends to a chat, which it gets as saved.
 
     The read, *extend* and the save hold the chat's lock together: *extend*
     sees every save made before it, and none made meanwhile is lost from the
     cache. Without the lock nothing is saved: that could put old data back.
+    The chat is read from the database, not the cache: a cached copy can
+    predate the last save, and saving it would write its old usage totals
+    and run records back over the committed ones.
+
+    Returns False only when the lock was not had, so *extend* never ran.
     """
     async with _get_session_lock(session_id) as lock_acquired:
         if not lock_acquired:
             logger.warning(f"Session {session_id} not extended: no lock")
-            return
-        session = await get_chat_session(session_id)
+            return False
+        session = await _get_session_from_db(session_id)
         if session is None:
-            return
+            return True
         saved = len(session.messages)
         await extend(session)
         if len(session.messages) == saved:
-            return
+            return True
         await _save_session_to_db(
             session,
             await chat_db().get_next_sequence(session_id),
@@ -1994,6 +2028,7 @@ async def extend_saved_session(
         except Exception as e:
             logger.warning(f"Cache write failed for session {session_id}: {e}")
             await invalidate_session_cache(session_id)
+    return True
 
 
 def _next_sequence_held(messages: list[ChatMessage]) -> int | None:

@@ -26,6 +26,7 @@ from backend.copilot import model as chat_model
 from backend.copilot.constants import COPILOT_ERROR_PREFIX, COPILOT_SYSTEM_PREFIX
 from backend.copilot.continuation import KEEP_GOING_NOTE
 from backend.copilot.shared_copy import share_as_copy
+from backend.copilot.turn_save import TurnSaveTracker
 from backend.data.redis_client import get_redis_async
 from backend.util.exceptions import DatabaseError, NotFoundError, RedisError
 
@@ -88,6 +89,100 @@ async def _acquired_session_lock(*_args, **_kwargs):
 @asynccontextmanager
 async def _allowed_live_access(*_args, **_kwargs):
     yield True
+
+
+@pytest.mark.asyncio
+async def test_final_save_refreshes_after_rows_commit_even_if_cache_fails(
+    mocker: MockerFixture,
+) -> None:
+    session = ChatSession.new(user_id="user-1", dry_run=False)
+    events = []
+
+    @asynccontextmanager
+    async def acquired_lock(_session_id: str):
+        yield True
+
+    session.messages.append(ChatMessage(role="assistant", content="partial"))
+    refreshed = asyncio.Event()
+
+    async def write(*args, **kwargs):
+        events.append("committed")
+        return 1
+
+    async def refresh():
+        events.append("refresh")
+        refreshed.set()
+
+    async def fail_cache(_session):
+        events.append("cache")
+        raise RuntimeError("cache failed")
+
+    db = mocker.MagicMock(
+        get_next_sequence=mocker.AsyncMock(return_value=1),
+        update_chat_session=mocker.AsyncMock(),
+        add_chat_messages_batch=mocker.AsyncMock(side_effect=write),
+    )
+    mocker.patch.object(chat_model, "chat_db", return_value=db)
+    mocker.patch.object(chat_model, "_get_session_lock", new=acquired_lock)
+    mocker.patch.object(
+        chat_model,
+        "_get_session_from_cache",
+        new=mocker.AsyncMock(return_value=session),
+    )
+    mocker.patch.object(chat_model, "cache_chat_session", new=fail_cache)
+    invalidate = mocker.patch.object(
+        chat_model, "invalidate_session_cache", new=mocker.AsyncMock()
+    )
+    with pytest.raises(RedisError, match="cache failed"):
+        await upsert_chat_session(session, on_db_saved=TurnSaveTracker(refresh))
+    await asyncio.wait_for(refreshed.wait(), timeout=5)
+    assert events[0] == "committed"
+    assert sorted(events[1:]) == ["cache", "refresh"]
+    # The copy cached before this save must not be read back under the lock.
+    invalidate.assert_awaited_once_with(session.session_id)
+
+
+@pytest.mark.asyncio
+async def test_extend_saved_session_reads_the_database_not_the_cache(
+    mocker: MockerFixture,
+) -> None:
+    @asynccontextmanager
+    async def acquired_lock(_session_id: str):
+        yield True
+
+    stale = ChatSession.new(user_id="user-1", dry_run=False)
+    saved = stale.model_copy(deep=True)
+    saved.successful_agent_runs = {"graph-1": 1}
+    seen: list[ChatSession] = []
+
+    async def extend(session: ChatSession) -> None:
+        seen.append(session)
+        session.messages.append(ChatMessage(role="assistant", content="stopped"))
+
+    db = mocker.MagicMock(get_next_sequence=mocker.AsyncMock(return_value=0))
+    mocker.patch.object(chat_model, "chat_db", return_value=db)
+    mocker.patch.object(chat_model, "_get_session_lock", new=acquired_lock)
+    from_cache = mocker.patch.object(
+        chat_model,
+        "_get_session_from_cache",
+        new=mocker.AsyncMock(return_value=stale),
+    )
+    mocker.patch.object(
+        chat_model, "_get_session_from_db", new=mocker.AsyncMock(return_value=saved)
+    )
+    save = mocker.patch.object(
+        chat_model, "_save_session_to_db", new=mocker.AsyncMock()
+    )
+    mocker.patch.object(chat_model, "cache_chat_session", new=mocker.AsyncMock())
+
+    assert await chat_model.extend_saved_session(stale.session_id, extend)
+
+    # A copy cached before the engine's last save must not be written back.
+    from_cache.assert_not_awaited()
+    assert seen == [saved]
+    save.assert_awaited_once()
+    assert save.await_args is not None
+    assert save.await_args.args[0] is saved
 
 
 def test_legacy_session_metadata_defaults_to_cloud_execution() -> None:

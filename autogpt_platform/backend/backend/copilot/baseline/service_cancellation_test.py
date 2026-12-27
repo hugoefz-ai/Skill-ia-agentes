@@ -23,6 +23,7 @@ from backend.copilot.response_model import (
     StreamToolOutputAvailable,
 )
 from backend.copilot.tool_display import emit_tool_display_name
+from backend.copilot.turn_save import TurnSaveTracker
 
 
 @pytest.mark.asyncio
@@ -55,10 +56,18 @@ async def test_cancelled_stream_persists_named_calls_and_completed_sibling(
     monkeypatch.setattr(service, "execute_tool", AsyncMock(side_effect=execute))
     completed = asyncio.Event()
     names: dict[str, str] = {}
+    visible_at_refresh: list[list[ChatSession]] = []
+
+    async def on_turn_saved() -> None:
+        visible_at_refresh.append(list(baseline_io))
 
     async def consume() -> None:
         async for event in service.stream_chat_completion_baseline(
-            session.session_id, user_id="user-1", session=session, is_user_message=False
+            session.session_id,
+            user_id="user-1",
+            session=session,
+            is_user_message=False,
+            on_turn_saved=TurnSaveTracker(on_turn_saved),
         ):
             if isinstance(event, StreamToolDisplayAvailable):
                 names[event.data.toolCallId] = event.data.displayName
@@ -84,6 +93,7 @@ async def test_cancelled_stream_persists_named_calls_and_completed_sibling(
     assert interrupted.is_set()
     provider_stream.close.assert_awaited_once()
     [persisted] = baseline_io
+    assert visible_at_refresh == [[persisted]]
     assert [message.role for message in persisted.messages] == [
         "user",
         "assistant",
@@ -148,8 +158,10 @@ async def test_resumed_stream_sends_clean_tool_calls_and_retains_saved_names(
 def baseline_io(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[ChatSession]]:
     persisted: list[ChatSession] = []
 
-    async def save(session: ChatSession) -> ChatSession:
+    async def save(session: ChatSession, *, on_db_saved=None) -> ChatSession:
         persisted.append(session.model_copy(deep=True))
+        if on_db_saved is not None:
+            await on_db_saved()
         return session
 
     monkeypatch.setattr(

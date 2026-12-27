@@ -27,7 +27,7 @@ from backend.api.features.experts.models import (
     Expert,
     ExpertSetupStatus,
 )
-from backend.copilot import after_turn, budget_gate
+from backend.copilot import after_turn, budget_gate, stream_registry, turn_save
 from backend.copilot.ai_spans import current_span_id
 from backend.copilot.background_task import BACKGROUND_TIMEOUT_MESSAGE
 from backend.copilot.constants import EMPTY_COMPLETION_NOTICE, STREAM_INCOMPLETE_MARKER
@@ -77,6 +77,7 @@ from backend.copilot.tree import TurnEnvelope
 from backend.copilot.trial_cost_context import get_trial_cost_context
 from backend.copilot.trial_reads import SharedTrialReads, trial_reads_shared
 from backend.copilot.turn_pause import TurnPause
+from backend.copilot.turn_save import write_then_notify
 from backend.copilot.turn_tracing import TurnTrace
 from backend.copilot.usage_activation import get_ready_usage_state
 from backend.data import db_accessors, tenancy
@@ -722,10 +723,194 @@ class TestExecuteAsyncAclose:
         cluster_lock = MagicMock()
 
         patches = self._patches(published)
-        with patches[0], patches[1], patches[2], patches[3], patches[4]:
+        with (
+            patches[0],
+            patches[1],
+            patches[2],
+            patches[3] as mark,
+            patches[4],
+            patch.object(stream_registry, "notify_stopped_turn_saved") as refresh,
+        ):
+            mark.return_value = True
             await proc._execute_async(_make_entry(), cancel, cluster_lock, _make_log())
 
         assert published.aclose_called is True
+        mark.assert_awaited_once()
+        refresh.assert_not_awaited()
+
+    @contextmanager
+    def _captured_notifiers(self) -> Iterator[list[asyncio.Task]]:
+        """Collect the post-save notifier tasks so a test awaits each one
+        instead of hoping a single loop turn lets it finish."""
+        spawned: list[asyncio.Task] = []
+        spawn = turn_save.spawn_background_task
+
+        def capture(coro, *, name: str) -> asyncio.Task:
+            task = spawn(coro, name=name)
+            spawned.append(task)
+            return task
+
+        with patch.object(turn_save, "spawn_background_task", side_effect=capture):
+            yield spawned
+
+    @staticmethod
+    def _stopped_turn_meta(meta: dict[str, str]) -> AsyncMock:
+        redis = AsyncMock()
+        redis.hgetall.side_effect = lambda *_: dict(meta)
+        return redis
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("cancelled", "current_turn", "status", "should_refresh"),
+        [
+            (True, "turn-1", "failed", True),
+            (True, "turn-2", "failed", False),
+            (True, "turn-1", "running", False),
+            (False, "turn-1", "failed", False),
+        ],
+    )
+    async def test_only_a_late_stop_refreshes_the_same_turn_after_save(
+        self, cancelled: bool, current_turn: str, status: str, should_refresh: bool
+    ) -> None:
+        order: list[str] = []
+
+        async def save() -> None:
+            order.append("saved")
+
+        async def deliver_refresh(event, channel, *, raise_on_error) -> None:
+            assert raise_on_error
+            order.append("refresh")
+
+        class SavingStream(_TrackedStream):
+            async def aclose(self) -> None:
+                await write_then_notify(
+                    save(), engine.call_args.kwargs["on_turn_saved"]
+                )
+                # The notifier finishes before completion reads the flag.
+                await asyncio.gather(*spawned)
+                await super().aclose()
+
+        published = SavingStream(events=[MagicMock()])
+        cancel = threading.Event()
+        if cancelled:
+            cancel.set()
+        redis = self._stopped_turn_meta(
+            {"turn_id": current_turn, "user_id": "user-1", "status": status}
+        )
+        patches = self._patches(published)
+        with (
+            patches[0],
+            patches[1] as engine,
+            patches[2],
+            patches[3] as mark,
+            patches[4],
+            self._captured_notifiers() as spawned,
+            patch.object(stream_registry, "get_redis_async", return_value=redis),
+            patch.object(stream_registry, "publish_chunk") as chunk,
+            patch.object(
+                stream_registry._notification_bus,
+                "publish_event",
+                side_effect=deliver_refresh,
+            ) as deliver,
+        ):
+            mark.return_value = status == "running"
+            await CoPilotProcessor()._execute_async(
+                _make_entry(), cancel, MagicMock(), _make_log()
+            )
+
+        assert published.aclose_called
+        assert len(spawned) == 1 and spawned[0].done()
+        # The processor publishes its setup status before it starts the engine.
+        chunk.assert_awaited_once()
+        assert isinstance(chunk.await_args.args[1], StreamStatus)
+        mark.assert_awaited_once()
+        assert mark.await_args.kwargs["turn_saved"] is True
+        redis.delete.assert_not_awaited()
+        if not should_refresh:
+            deliver.assert_not_awaited()
+            assert order == ["saved"]
+            return
+        deliver.assert_awaited_once()
+        assert order == ["saved", "refresh"]
+        event, channel = deliver.await_args.args
+        assert channel == event.user_id == "user-1"
+        assert event.payload.model_dump() == {
+            "type": "copilot_refresh",
+            "event": "stopped_turn_saved",
+            "session_id": "sess-1",
+            "turn_id": "turn-1",
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("save_before_completion", [True, False])
+    async def test_a_stopped_turn_refreshes_once_its_completion_is_written(
+        self, save_before_completion: bool
+    ) -> None:
+        """The save's notifier can find the turn still running. A completion
+        that carries ``turn_saved`` needs no refresh; one that read the flag
+        before the save gets the refresh once it has marked the turn failed."""
+        order: list[str] = []
+        meta = {"turn_id": "turn-1", "user_id": "user-1", "status": "running"}
+
+        async def save() -> None:
+            order.append("saved")
+
+        async def save_and_notify() -> None:
+            await write_then_notify(save(), engine.call_args.kwargs["on_turn_saved"])
+            await asyncio.gather(*spawned)
+
+        async def deliver_refresh(event, channel, *, raise_on_error) -> None:
+            order.append(f"refresh:{meta['status']}")
+
+        class SavingStream(_TrackedStream):
+            async def aclose(self) -> None:
+                if save_before_completion:
+                    await save_and_notify()
+                await super().aclose()
+
+        async def complete(*_args, **_kwargs) -> bool:
+            if not save_before_completion:
+                # Lands after the completion read the flag.
+                await save_and_notify()
+            meta["status"] = "failed"
+            order.append("completed")
+            return True
+
+        cancel = threading.Event()
+        cancel.set()
+        patches = self._patches(SavingStream(events=[MagicMock()]))
+        with (
+            patches[0],
+            patches[1] as engine,
+            patches[2],
+            patches[3] as mark,
+            patches[4],
+            self._captured_notifiers() as spawned,
+            patch.object(
+                stream_registry,
+                "get_redis_async",
+                return_value=self._stopped_turn_meta(meta),
+            ),
+            patch.object(stream_registry, "publish_chunk"),
+            patch.object(
+                stream_registry._notification_bus,
+                "publish_event",
+                side_effect=deliver_refresh,
+            ) as deliver,
+        ):
+            mark.side_effect = complete
+            await CoPilotProcessor()._execute_async(
+                _make_entry(), cancel, MagicMock(), _make_log()
+            )
+
+        assert len(spawned) == 1 and spawned[0].done()
+        assert mark.await_args.kwargs["turn_saved"] is save_before_completion
+        if save_before_completion:
+            deliver.assert_not_awaited()
+            assert order == ["saved", "completed"]
+        else:
+            deliver.assert_awaited_once()
+            assert order == ["saved", "completed", "refresh:failed"]
 
     @pytest.mark.asyncio
     async def test_a_cancelled_turn_stops_sharing_its_trial_read(self) -> None:
@@ -1727,6 +1912,7 @@ async def test_a_refused_owners_turn_ends_before_anything_runs(
         turn_id="turn-1",
         skip_error_publish=False,
         turn_origin="scheduled",
+        turn_saved=False,
     )
     alert.assert_not_called()
 
@@ -1794,6 +1980,7 @@ async def test_unowned_expert_session_fails_before_engine_work() -> None:
         turn_id="turn-1",
         skip_error_publish=False,
         turn_origin="chat",
+        turn_saved=False,
     )
 
 
@@ -1870,6 +2057,7 @@ async def test_expert_tenancy_errors_publish_actionable_copy(
         turn_id="turn-1",
         skip_error_publish=False,
         turn_origin="chat",
+        turn_saved=False,
     )
 
 
@@ -2582,6 +2770,7 @@ async def test_codex_release_failure_does_not_fail_successful_turn():
         turn_id="turn-codex",
         skip_error_publish=False,
         turn_origin="chat",
+        turn_saved=False,
     )
 
 
@@ -2639,6 +2828,7 @@ async def test_codex_checkpoint_failure_fails_closed_after_successful_turn():
         turn_id="turn-codex",
         skip_error_publish=False,
         turn_origin="chat",
+        turn_saved=False,
     )
 
 
@@ -2677,6 +2867,7 @@ async def test_codex_queue_route_mismatch_fails_before_credential_acquire():
         turn_id="turn-codex",
         skip_error_publish=False,
         turn_origin="chat",
+        turn_saved=False,
     )
 
 
@@ -2722,6 +2913,7 @@ async def test_codex_entitlement_is_checked_before_credential_acquire():
         turn_id="turn-codex",
         skip_error_publish=False,
         turn_origin="chat",
+        turn_saved=False,
     )
 
 
@@ -2773,6 +2965,7 @@ async def test_codex_busy_credential_fails_closed_without_platform_fallback():
         turn_id="turn-codex",
         skip_error_publish=False,
         turn_origin="chat",
+        turn_saved=False,
     )
 
 
