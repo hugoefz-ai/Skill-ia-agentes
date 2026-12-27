@@ -13,6 +13,7 @@ import {
 } from "@/components/organisms/VoicePicker/helpers";
 import { trackExperts } from "@/services/experts/experts-analytics";
 import { invalidateExpertRosterQueries } from "@/services/experts/invalidate-experts";
+import { invalidateAllScheduleQueries } from "@/services/schedules/invalidate-schedules";
 import { useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
 import { useRef, useState } from "react";
@@ -81,6 +82,11 @@ export function useHireFlow(expert: Expert | null) {
         data: { template_id: expert.id, surface: "expert_page" },
       });
       const result = response.data as HireResult;
+      // Re-hiring restores some schedules and leaves others paused. The
+      // schedule lists (and the library agents they flip) refresh in the
+      // background: the hire has succeeded, so don't hold the voice picker
+      // or navigation on those refetches.
+      void invalidateAllScheduleQueries(queryClient).catch(() => undefined);
       await invalidateExpertRosterQueries(queryClient);
       pendingCelebrationRef.current = result;
       setHireResult(result);

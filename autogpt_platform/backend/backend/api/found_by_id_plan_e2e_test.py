@@ -89,6 +89,7 @@ NO_DESKTOP_HERE = (503, "E2B is not configured on this deployment.")
 class Route(BaseModel):
     method: str
     path: str
+    params: dict[str, str] = {}
     body: dict[str, Any] | None = None
     # What it finds by id, which "{id}" in its path or body names.
     finds: Literal["chat", "webhook", "expert", "scheduled chat"]
@@ -163,6 +164,17 @@ ROUTES = {
         path="/api/experts/{id}/schedules/resume",
         finds="expert",
         let_through=(200, "the expert"),
+    ),
+    "expert workflow schedule resume": Route(
+        method="POST",
+        path="/api/experts/{id}/schedules/no-such-schedule/resume",
+        params={"workflow_id": "no-such-workflow"},
+        # The fingerprint of a schedule the page showed, which is not there:
+        # the route finds the expert and checks its plan before it looks at
+        # the schedule.
+        body={"fingerprint": "no-such-fingerprint"},
+        finds="expert",
+        let_through=(404, "Schedule not found"),
     ),
     "expert budget reset": Route(
         method="POST",
@@ -300,6 +312,7 @@ ROWS = [
     *_found_where_open("expert skills"),
     *_found_where_open("expert workflows"),
     *_found_where_open("expert schedules resume"),
+    *_found_where_open("expert workflow schedule resume"),
     *_found_where_open("expert budget reset"),
     *_found_where_open("expert routine enable"),
     *_listed_where_open("scheduled chat resume"),
@@ -602,6 +615,7 @@ async def _ask(client: httpx.AsyncClient, world: World, row: Row) -> tuple[int, 
         route.method,
         route.path.replace("{id}", found),
         headers=world.open(row.open),
+        params=route.params,
         json=body,
     )
     return response.status_code, _said(response, world)

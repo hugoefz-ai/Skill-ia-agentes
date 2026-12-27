@@ -7,6 +7,7 @@ run-time budget gate every expert-attributed execution passes through.
 Split out of ``experts_db`` to keep both files within the size guideline.
 """
 
+import asyncio
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -22,7 +23,7 @@ from backend.api.features.experts.errors import (
     BudgetResetFailedError,
     ExpertScheduleCleanupError,
 )
-from backend.api.features.experts.models import ExpertDetachPreview
+from backend.api.features.experts.models import Expert, ExpertDetachPreview
 from backend.api.features.orgs.rollout import team_expert_chats_enabled
 from backend.copilot import db as chat_db
 from backend.copilot.dream.registry import sync_expert_scope
@@ -43,11 +44,13 @@ from backend.data.expert_spend import (
     window_end,
     window_start,
 )
+from backend.data.expert_workflow_lock import workflow_trigger_lock
 from backend.data.model import CredentialsMetaInput
 from backend.data.tenancy import agent_graph_attachment_barrier
 from backend.data.user import get_user_by_id
 from backend.util.clients import get_scheduler_client
 from backend.util.exceptions import (
+    ConflictError,
     ExpertRunPausedError,
     NotFoundError,
     ScheduleCreatorAccessRevoked,
@@ -57,6 +60,7 @@ from backend.util.timezone_utils import get_user_timezone_or_utc
 
 if TYPE_CHECKING:
     from backend.data.graph import GraphModel
+    from backend.executor.cluster_lock import AsyncClusterLock
 
 logger = logging.getLogger(__name__)
 settings = Settings()
@@ -290,17 +294,39 @@ async def create_pending_workflow_schedules(user_id: str, expert_id: str) -> int
 
 
 async def delete_workflow_schedule(
-    schedule_id: str, user_id: str, expert_id: str
+    schedule_id: str,
+    user_id: str,
+    expert_id: str,
+    *,
+    removal_id: str | None,
+    graph_id: str | None,
+    generation: str | None,
 ) -> None:
-    """Drop the schedule of a workflow being removed from an expert."""
-    if not await _delete_schedule_best_effort(schedule_id, user_id, expert_id):
-        raise ExpertScheduleCleanupError(
-            f"Could not delete workflow schedule #{schedule_id}"
-        )
+    """Drop the install-time schedule of a workflow removed from an expert.
+
+    Removal pauses it before the unlink, so a failure here leaves it paused,
+    and ``_delete_schedule_best_effort`` logs it by id. This runs after the
+    unlink commits, when the id may already name a newer job, so the
+    Scheduler deletes only the paused job of *graph_id* and *generation*
+    that carries no receipt but this removal's *removal_id*."""
+    await _delete_schedule_best_effort(
+        schedule_id,
+        user_id,
+        expert_id,
+        paused_by_removal=removal_id or "",
+        graph_id=graph_id,
+        generation=generation,
+    )
 
 
 async def _delete_schedule_best_effort(
-    schedule_id: str, user_id: str, expert_id: str
+    schedule_id: str,
+    user_id: str,
+    expert_id: str,
+    *,
+    paused_by_removal: str | None = None,
+    graph_id: str | None = None,
+    generation: str | None = None,
 ) -> bool:
     """Never leave a schedule firing with no row pointing at it. One
     immediate retry covers transient RPC blips; a persistent failure is
@@ -310,7 +336,18 @@ async def _delete_schedule_best_effort(
     last_error: Exception | None = None
     for _attempt in range(2):
         try:
-            await get_scheduler_client().delete_schedule(schedule_id, user_id=user_id)
+            if paused_by_removal is None:
+                await get_scheduler_client().delete_schedule(
+                    schedule_id, user_id=user_id
+                )
+            else:
+                await get_scheduler_client().delete_schedule(
+                    schedule_id,
+                    user_id=user_id,
+                    paused_by_removal=paused_by_removal,
+                    graph_id=graph_id,
+                    generation=generation,
+                )
             return True
         except NotFoundError:
             return True
@@ -402,71 +439,141 @@ async def detach_expert_triggers(user_id: str, expert_id: str) -> None:
             )
 
 
+# How long a cancelled removal waits for a pause already sent. The wait bounds
+# only the reply: a pause written later than this finds the undo's record and
+# changes nothing.
+_PAUSE_SETTLE_SECONDS = 5
+
+
 async def suspend_workflow_triggers(
     user_id: str,
     expert_id: str,
-    graph_id: str,
+    graph_id: str | None,
     *,
-    except_schedule_id: str | None = None,
+    lock: "AsyncClusterLock",
+    paused: list[tuple[str, str, str | None]],
+    install_schedule_id: str | None = None,
 ) -> list[str]:
-    """Stop the expert's remaining triggers for *graph_id*, and name them.
+    """Pause every schedule of a workflow being removed, and name the ones
+    the expert made itself.
 
-    ``ExpertWorkflow.scheduleId`` records only the install-time schedule. A cron
-    the expert made through ``run_agent`` and a webhook preset it set up are
-    stored separately, so without this an uninstalled workflow keeps firing
-    under the expert's attribution and spending the owner's money. Paused
-    rather than deleted, because a schedule the user made themselves is theirs
-    to keep.
+    ``ExpertWorkflow.scheduleId`` records only the install-time schedule. A
+    cron the expert made through ``run_agent`` is stored separately, so
+    without this an uninstalled workflow keeps firing under the expert's
+    attribution and spending the owner's money. Paused rather than deleted,
+    because a schedule the user made themselves is theirs to keep.
+
+    A pause can be undone, so removal pauses before it unlinks and calls
+    ``resume_paused_triggers`` with *paused* if the unlink does not commit.
+    Each attempt has a unique receipt, so undo is safe even when the
+    reply is lost or the user had paused the job already. The install-time
+    schedule is paused but not named: removal deletes it after the unlink.
+    Each entry of *paused* also names the generation of the job it paused:
+    the Scheduler refuses a pause, or that later delete, against a newer job
+    reusing the id. The install-time job is marked, so no generic resume
+    restarts it once the unlink commits.
+
+    A paused schedule still marked for re-hire loses the mark, so a re-hire
+    after the removal cannot restart it. Webhooks are not touched here:
+    ``remove_workflow`` deactivates them in its unlink transaction.
     """
     stopped: list[str] = []
-    presets = await prisma.models.AgentPreset.prisma().find_many(
-        where={
-            "expertId": expert_id,
-            "userId": user_id,
-            "agentGraphId": graph_id,
-            "isDeleted": False,
-            "isActive": True,
-        }
-    )
-    if presets:
-        await prisma.models.AgentPreset.prisma().update_many(
-            where={
-                "expertId": expert_id,
-                "userId": user_id,
-                "agentGraphId": graph_id,
-                "isDeleted": False,
-                "isActive": True,
-            },
-            data={"isActive": False},
-        )
-        stopped.extend(p.name for p in presets)
-
     try:
         scheduler = get_scheduler_client()
-        schedules = await _get_expert_schedules(user_id, expert_id)
-    except Exception as e:
-        # Best-effort: an unreachable scheduler must not fail the uninstall
-        # itself. The survivors stay expert-attributed, so the detach preview
-        # and the archive sweep still find them.
-        logger.warning(
-            f"Could not list schedules while removing graph #{graph_id} from "
-            f"expert #{expert_id}: {type(e).__name__}: {e}"
-        )
-        return stopped
-    for schedule in schedules:
-        if schedule.graph_id != graph_id or schedule.id == except_schedule_id:
-            continue
-        try:
-            await scheduler.pause_schedule(schedule.id, user_id=user_id)
-            stopped.append(schedule.name or schedule.cron or schedule.id)
-        except Exception as e:
-            # Unlike detach, no run-time gate catches a survivor: the expert
-            # stays active and execution never checks membership (#14607).
-            logger.warning(
-                f"Failed to pause schedule #{schedule.id} while removing graph "
-                f"#{graph_id} from expert #{expert_id}: {type(e).__name__}: {e}"
+
+        async def pause(
+            schedule_id: str, generation: str | None, install: bool = False
+        ) -> bool:
+            if not await lock.refresh():
+                raise ConflictError("Workflow removal lost its lock. Please retry.")
+            removal_id = uuid.uuid4().hex
+            paused.append((schedule_id, removal_id, generation))
+            pending = asyncio.ensure_future(
+                scheduler.pause_schedule(
+                    schedule_id,
+                    user_id=user_id,
+                    removal_id=removal_id,
+                    generation=generation,
+                    removing_install=install,
+                )
             )
+            try:
+                return await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                # Give an in-flight write time to finish. Even if its reply
+                # never arrives, undo can check the receipt in the job store,
+                # and an undo that arrives first leaves a record there that
+                # makes this pause a no-op when it lands.
+                try:
+                    await asyncio.wait_for(pending, timeout=_PAUSE_SETTLE_SECONDS)
+                except Exception:
+                    logger.warning("Pause reply unavailable during workflow removal")
+                raise
+            except NotFoundError:
+                # Concurrent deletion already stopped this trigger, or the id
+                # now names a newer job, which is left alone.
+                paused.pop()
+                return False
+
+        # By id: a schedule stored before expert attribution is not listed.
+        if install_schedule_id:
+            try:
+                install_job = await scheduler.get_execution_schedule(
+                    install_schedule_id, user_id=user_id
+                )
+            except NotFoundError:
+                install_job = None
+            if install_job is not None:
+                await pause(
+                    install_schedule_id,
+                    getattr(install_job, "generation", None),
+                    install=True,
+                )
+        if graph_id is None:
+            return stopped
+        for schedule in await _get_expert_schedules(
+            user_id, expert_id, include_paused=True
+        ):
+            if schedule.graph_id != graph_id or schedule.id == install_schedule_id:
+                continue
+            # Paused ones too: an earlier attempt's pause may still be in
+            # effect with its undo on the way. Pausing again takes its receipt
+            # over, so that undo can't restart the job once this one commits.
+            # A job someone else paused is left as it is.
+            if await pause(schedule.id, schedule.generation):
+                stopped.append(schedule.name or schedule.cron or schedule.id)
+    except ConflictError:
+        raise
+    except Exception as exc:
+        raise ExpertScheduleCleanupError(
+            "The workflow's schedules could not be paused. Retry removal."
+        ) from exc
     return stopped
+
+
+async def resume_paused_triggers(
+    user_id: str,
+    attempts: list[tuple[str, str, str | None]],
+    *,
+    lock: "AsyncClusterLock",
+) -> None:
+    """Undo only writes made by this removal, while it still owns the lease."""
+    scheduler = get_scheduler_client()
+    for schedule_id, removal_id, _generation in attempts:
+        if not await lock.refresh():
+            logger.warning("Skipping rollback after losing the workflow removal lease")
+            return
+        try:
+            await scheduler.resume_schedule(
+                schedule_id, user_id=user_id, undo_removal=removal_id
+            )
+        except Exception as e:
+            # The workflow is still installed, so the owner can resume it
+            # from the Team page.
+            logger.warning(
+                f"Could not resume schedule #{schedule_id} after a failed "
+                f"workflow removal: {type(e).__name__}: {e}"
+            )
 
 
 async def reattach_expert_triggers(user_id: str, expert_id: str) -> None:
@@ -485,6 +592,15 @@ async def reattach_expert_triggers(user_id: str, expert_id: str) -> None:
     from backend.api.features.experts.experts_db import resolve_private_expert_tenancy
 
     organization_id, team_id = await resolve_private_expert_tenancy(user_id, expert_id)
+    # Under the lease removal holds from its sweep to its unlink, so no
+    # trigger restored here appears after removal has stopped its workflow.
+    async with workflow_trigger_lock(user_id, expert_id):
+        await _reattach_expert_triggers(user_id, expert_id, organization_id, team_id)
+
+
+async def _reattach_expert_triggers(
+    user_id: str, expert_id: str, organization_id: str, team_id: str | None
+) -> None:
     await prisma.models.AgentPreset.prisma().update_many(
         where={
             "expertId": expert_id,
@@ -516,6 +632,25 @@ async def reattach_expert_triggers(user_id: str, expert_id: str) -> None:
                 f"Failed to resume schedule #{schedule.id} while reviving "
                 f"expert #{expert_id}: {type(e).__name__}: {e}"
             )
+
+
+async def resume_expert_workflow_schedule(
+    user_id: str, expert: Expert, workflow_id: str, schedule_id: str, fingerprint: str
+) -> None:
+    """Resume the schedule the owner saw, if it is still unchanged.
+
+    *fingerprint* is the one the schedule listing gave the owner. The
+    scheduler compares it with its own stored job, so the request never
+    carries the configuration itself."""
+    if not any(w.id == workflow_id for w in expert.workflows):
+        raise NotFoundError("Schedule not found")
+    await get_scheduler_client().resume_expert_schedule(
+        user_id=user_id,
+        expert_id=expert.id,
+        workflow_id=workflow_id,
+        schedule_id=schedule_id,
+        fingerprint=fingerprint,
+    )
 
 
 async def pause_expert_schedules(user_id: str, expert_id: str, reason: str) -> bool:

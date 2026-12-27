@@ -8,6 +8,7 @@ a job stored without it reads as unmarked. Races between the writers are in
 in ``api/features/experts/rehire_schedules_test.py``.
 """
 
+import asyncio
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
@@ -18,7 +19,12 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
-from backend.executor.scheduler import GraphExecutionJobArgs, execute_graph
+from backend.data import expert_workflow_lock
+from backend.executor.scheduler import (
+    GraphExecutionJobArgs,
+    _ExpertSelection,
+    execute_graph,
+)
 from backend.executor.scheduler_jobstore_test_helpers import (
     CRON,
     STORE,
@@ -30,6 +36,319 @@ from backend.executor.scheduler_jobstore_test_helpers import (
     sqlite_scheduler,
     stored,
 )
+from backend.util.exceptions import ConflictError, NotFoundError
+from backend.util.testing import cancel_left_running
+
+
+def _selection(info, workflow_id: str = "install"):
+    assert info.expert_id and info.fingerprint
+    return _ExpertSelection(info.expert_id, workflow_id, info.fingerprint)
+
+
+def _expected(info) -> tuple[str, str, str]:
+    return (info.expert_id, info.graph_id, info.fingerprint)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state",
+    [
+        "active",
+        "removed",
+        "reinstalled",
+        "paused",
+        "expired",
+        "lease_lost_at_write",
+        "paused_at_write",
+        "sibling_removed_during_write",
+        "wrong_workflow",
+        "cancelled",
+    ],
+)
+async def test_delayed_resume_checks_the_current_installation(
+    tmp_path, mocker, monkeypatch, state
+):
+    with sqlite_scheduler(tmp_path) as scheduler:
+        add_graph_job(scheduler)
+        assert pause(scheduler)
+        selected = stored(scheduler)
+        # The platform rows are separate from this real SQLite jobstore.
+        monkeypatch.setenv("DIRECT_URL", "postgresql://db/platform?schema=tenant")
+        engine = mocker.patch("backend.data.expert_workflow_lock._engine")
+        connection = engine.return_value.begin.return_value.__enter__.return_value
+        connection.execute.return_value.scalars.return_value = (
+            [] if state == "paused_at_write" else ["install"]
+        )
+        guard = mocker.MagicMock()
+        guard.__aenter__.return_value.refresh = mocker.AsyncMock(
+            return_value=state != "expired"
+        )
+        mocker.patch(
+            "backend.executor.scheduler.workflow_trigger_lock", return_value=guard
+        )
+        held = mocker.patch(
+            "backend.executor.scheduler.lease_held",
+            return_value=state != "lease_lost_at_write",
+        )
+        workflow = mocker.Mock(
+            id="new" if state == "reinstalled" else "install",
+            graph_id=selected.graph_id,
+        )
+        if state == "wrong_workflow":
+            workflow.graph_id = "other-graph"
+        expert = mocker.Mock(
+            is_archived=False,
+            schedules_paused_at=1 if state == "paused" else None,
+            workflows=[] if state == "removed" else [workflow],
+        )
+        if state == "sibling_removed_during_write":
+            # Removal holds the other installation's row lock. After it
+            # commits, the shared-lock query returns only this installation.
+            expert.workflows.append(mocker.Mock(id="other", graph_id=selected.graph_id))
+        db = mocker.patch("backend.executor.scheduler.experts_db")
+        db.return_value.get_expert = mocker.AsyncMock(return_value=expert)
+        resume = scheduler._resume_expert_schedule(
+            USER, selected.id, _selection(selected)
+        )
+        if state == "cancelled":
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def delayed(write):
+                started.set()
+                await release.wait()
+                return write()
+
+            # The module's own handle: asyncio.to_thread itself is shared by
+            # every test running on this loop.
+            mocker.patch("backend.executor.scheduler._to_thread", delayed)
+            task = asyncio.create_task(resume)
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                task.cancel()
+                await asyncio.sleep(0)
+                guard.__aexit__.assert_not_awaited()
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            finally:
+                # Never leave the resume writing to a jobstore that is shut.
+                release.set()
+                await cancel_left_running(task)
+            guard.__aexit__.assert_awaited_once()
+            assert stored(scheduler).next_run_time
+        elif state == "wrong_workflow":
+            with pytest.raises(NotFoundError):
+                await resume
+            assert not stored(scheduler).next_run_time
+        elif state == "active":
+            assert await resume
+            assert stored(scheduler).next_run_time
+            assert engine.call_args.args[0] == "postgresql://db/platform"
+            assert "tenant." in str(connection.execute.call_args.args[0])
+            held.assert_called_once_with(guard.__aenter__.return_value)
+        else:
+            with pytest.raises(ConflictError):
+                await resume
+            assert not stored(scheduler).next_run_time
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"expert_id": "other"},
+        {"generation": "new"},
+        {"input_data": {"count": 2}},
+        {"input_credentials": {}, "graph_version": 2},
+    ],
+)
+def test_an_expert_resume_never_changes_a_replacement(tmp_path, change):
+    with sqlite_scheduler(tmp_path) as scheduler:
+        add_graph_job(scheduler)
+        assert pause(scheduler)
+        selected = stored(scheduler)
+        scheduler.scheduler.remove_job(selected.id, jobstore=STORE)
+        replacement = graph_args().model_copy(update=change)
+        add_graph_job(scheduler, kwargs=replacement.model_dump(mode="json"))
+
+        assert pause(scheduler)
+        assert stored(scheduler).fingerprint != selected.fingerprint
+        with pytest.raises(NotFoundError):
+            scheduler._resume_schedule(selected.id, USER, expected=_expected(selected))
+        assert not stored(scheduler).next_run_time
+
+
+@pytest.mark.parametrize(
+    "before", ["running", "archive", "owner", "later-pause", "rename"]
+)
+def test_undo_a_workflow_removal_requires_its_own_receipt(tmp_path, before):
+    with sqlite_scheduler(tmp_path) as scheduler:
+        add_graph_job(scheduler)
+        if before in ("owner", "archive"):
+            scheduler.pause_execution_schedule(
+                "job-1", USER, for_expert_archive=before == "archive"
+            )
+        # The caller never receives the answer to this RPC.
+        scheduler.pause_execution_schedule("job-1", USER, removal_id="first")
+        assert not stored(scheduler).next_run_time
+        assert not stored(scheduler).paused_by_expert_archive
+        if before == "rename":
+            scheduler.update_graph_execution_schedule("job-1", USER, name="Other name")
+        if before == "later-pause":
+            scheduler.pause_execution_schedule("job-1", USER)
+        assert not scheduler.resume_execution_schedule(
+            "job-1", USER, undo_removal="different"
+        )
+        scheduler.resume_execution_schedule("job-1", USER, undo_removal="first")
+        job = stored(scheduler)
+        assert bool(job.next_run_time) is (before in ("running", "rename"))
+        assert job.paused_by_expert_archive is (before == "archive")
+        assert not scheduler.resume_execution_schedule(
+            "job-1", USER, undo_removal="first"
+        )
+
+
+def test_a_pause_that_lands_after_its_undo_is_a_no_op(tmp_path):
+    """The removal stopped waiting for a pause and undid it before the
+    Scheduler wrote it. The pause arriving afterwards must not stop the
+    workflow, which is still installed."""
+    with sqlite_scheduler(tmp_path) as scheduler:
+        add_graph_job(scheduler)
+
+        assert not scheduler.resume_execution_schedule(
+            "job-1", USER, undo_removal="late"
+        )
+        assert not scheduler.pause_execution_schedule("job-1", USER, removal_id="late")
+        assert stored(scheduler).next_run_time
+        # An edit keeps the record, and only that removal's pause is refused.
+        scheduler.update_graph_execution_schedule("job-1", USER, name="Other name")
+        assert not scheduler.pause_execution_schedule("job-1", USER, removal_id="late")
+        assert stored(scheduler).next_run_time
+        assert scheduler.pause_execution_schedule("job-1", USER, removal_id="next")
+        assert not stored(scheduler).next_run_time
+
+
+def test_a_removal_retry_takes_over_the_failed_attempts_receipt(tmp_path):
+    """A failed attempt's undo can still be on its way when a retry finds the
+    job paused. Once the retry commits, that late undo must not restart it;
+    had the retry failed, its own undo restarts it."""
+    with sqlite_scheduler(tmp_path) as scheduler:
+        add_graph_job(scheduler)
+        assert scheduler.pause_execution_schedule("job-1", USER, removal_id="first")
+
+        assert scheduler.pause_execution_schedule("job-1", USER, removal_id="retry")
+
+        assert not scheduler.resume_execution_schedule(
+            "job-1", USER, undo_removal="first"
+        )
+        assert not stored(scheduler).next_run_time
+        assert scheduler.resume_execution_schedule("job-1", USER, undo_removal="retry")
+        assert stored(scheduler).next_run_time
+
+
+def test_a_removal_retry_leaves_a_job_someone_else_paused(tmp_path):
+    with sqlite_scheduler(tmp_path) as scheduler:
+        add_graph_job(scheduler)
+        assert pause(scheduler)
+
+        assert not scheduler.pause_execution_schedule("job-1", USER, removal_id="r")
+
+        assert not scheduler.resume_execution_schedule("job-1", USER, undo_removal="r")
+        assert not stored(scheduler).next_run_time
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "paused",
+        "owner-paused-first",
+        "replaced-running",
+        "replaced-other-graph",
+        "replaced-other-removal",
+        "replaced-owner-paused",
+    ],
+)
+def test_post_unlink_cleanup_deletes_only_the_job_removal_paused(tmp_path, case):
+    """Cleanup runs after the unlink commits, by when the id can name a newer
+    job. Only the job removal paused is deleted."""
+    with sqlite_scheduler(tmp_path) as scheduler:
+        add_graph_job(
+            scheduler, {**graph_args().model_dump(mode="json"), "generation": "g1"}
+        )
+        if case == "owner-paused-first":
+            pause(scheduler)
+        scheduler.pause_execution_schedule(
+            "job-1", USER, removal_id="mine", generation="g1", removing_install=True
+        )
+        if case.startswith("replaced"):
+            scheduler.scheduler.remove_job("job-1", jobstore=STORE)
+            kwargs = graph_args().model_dump(mode="json")
+            kwargs["generation"] = "g2"
+            if case == "replaced-other-graph":
+                kwargs["graph_id"] = "another-graph"
+            add_graph_job(scheduler, kwargs)
+            if case == "replaced-other-graph":
+                pause(scheduler)
+            elif case == "replaced-other-removal":
+                scheduler.pause_execution_schedule("job-1", USER, removal_id="theirs")
+            elif case == "replaced-owner-paused":
+                # Same owner and graph, paused, no receipt: only its
+                # generation tells it apart.
+                pause(scheduler)
+
+        def cleanup():
+            return scheduler.delete_graph_execution_schedule(
+                "job-1",
+                USER,
+                paused_by_removal="mine",
+                graph_id="graph-1",
+                generation="g1",
+            )
+
+        if case.startswith("replaced"):
+            with pytest.raises(NotFoundError):
+                cleanup()
+            assert stored(scheduler).id == "job-1"
+        else:
+            cleanup()
+            assert scheduler.scheduler.get_job("job-1", jobstore=STORE) is None
+
+
+def test_a_removal_pause_leaves_a_newer_job_under_the_id_alone(tmp_path):
+    with sqlite_scheduler(tmp_path) as scheduler:
+        add_graph_job(
+            scheduler, {**graph_args().model_dump(mode="json"), "generation": "g2"}
+        )
+
+        with pytest.raises(NotFoundError):
+            scheduler.pause_execution_schedule(
+                "job-1", USER, removal_id="r", generation="g1"
+            )
+
+        assert stored(scheduler).next_run_time
+
+
+@pytest.mark.parametrize("outcome", ["committed", "undone"])
+def test_only_the_removal_restarts_the_install_job_it_paused(tmp_path, outcome):
+    """Once the unlink commits the install-time job must stay stopped, even
+    if its delete never lands: a generic resume, as Copilot's, refuses it.
+    Undoing the removal hands it back to the owner."""
+    with sqlite_scheduler(tmp_path) as scheduler:
+        add_graph_job(scheduler)
+        assert pause(scheduler)
+        scheduler.pause_execution_schedule(
+            "job-1", USER, removal_id="r", removing_install=True
+        )
+        if outcome == "undone":
+            assert not scheduler.resume_execution_schedule(
+                "job-1", USER, undo_removal="r"
+            )
+            assert resume(scheduler)
+            assert stored(scheduler).next_run_time
+        else:
+            with pytest.raises(ConflictError):
+                resume(scheduler)
+            assert not stored(scheduler).next_run_time
 
 
 def test_the_archive_marks_a_running_schedule_it_pauses(tmp_path):
@@ -230,3 +549,102 @@ def test_a_create_sent_again_after_the_archive_paused_it_gets_that_schedule(
         )
 
         assert replayed.id == schedule_id and replayed.paused_by_expert_archive
+
+
+def test_the_fingerprint_survives_inputs_a_browser_cannot_echo(tmp_path):
+    """The Team page sends back only the fingerprint, so inputs a browser
+    would round (above 2**53, 1.0) never make an unchanged schedule look
+    edited, and an edit that such rounding would hide is still caught."""
+    with sqlite_scheduler(tmp_path) as scheduler:
+        args = graph_args().model_copy(
+            update={"input_data": {"n": 9007199254740993, "ratio": 1.0}}
+        )
+        add_graph_job(scheduler, kwargs=args.model_dump(mode="json"))
+        assert pause(scheduler)
+        selected = stored(scheduler)
+        assert scheduler._resume_schedule(
+            selected.id, USER, expected=_expected(selected)
+        )
+        assert stored(scheduler).input_data == args.input_data
+
+        scheduler.scheduler.remove_job(selected.id, jobstore=STORE)
+        edited = args.model_copy(update={"input_data": {"n": 9007199254740992}})
+        add_graph_job(scheduler, kwargs=edited.model_dump(mode="json"))
+        assert pause(scheduler)
+        with pytest.raises(NotFoundError):
+            scheduler._resume_schedule(selected.id, USER, expected=_expected(selected))
+        assert not stored(scheduler).next_run_time
+
+
+@pytest.mark.parametrize("mismatch", ["schedule", "graph"])
+def test_a_fingerprint_resumes_only_the_schedule_it_was_issued_for(tmp_path, mismatch):
+    """The schedule in the URL must be the one whose fingerprint the request
+    carries, and on the workflow's graph."""
+    with sqlite_scheduler(tmp_path) as scheduler:
+        add_graph_job(scheduler, job_id="job-1")
+        add_graph_job(
+            scheduler,
+            kwargs=graph_args("job-2").model_dump(mode="json"),
+            job_id="job-2",
+        )
+        for job_id in ("job-1", "job-2"):
+            assert scheduler.pause_execution_schedule(job_id, USER)
+        first, second = stored(scheduler, "job-1"), stored(scheduler, "job-2")
+        expected = (
+            _expected(second)
+            if mismatch == "schedule"
+            else (first.expert_id, "another-graph", first.fingerprint)
+        )
+        with pytest.raises(NotFoundError):
+            scheduler._resume_schedule(first.id, USER, expected=expected)
+        assert not stored(scheduler, "job-1").next_run_time
+
+
+@pytest.mark.parametrize("removed", ["validation", "writing", "sweeping"])
+def test_expert_cannot_add_a_job_while_removal_is_sweeping(
+    tmp_path, mocker, monkeypatch, removed
+):
+    # Removal keeps the lease for the whole test: don't wait it out.
+    monkeypatch.setattr(expert_workflow_lock, "LEASE_WAIT_SECONDS", 0)
+    owner = mocker.patch.object(expert_workflow_lock, "get_redis").return_value
+    owner.set.return_value = False
+    owner.get.return_value = "removing"
+    with sqlite_scheduler(tmp_path) as scheduler:
+        mocker.patch("backend.executor.scheduler.experts_db")
+
+        if removed != "sweeping":
+            owner.set.return_value = True
+        snapshots = iter(
+            [{"workflow"}, set() if removed == "validation" else {"workflow"}]
+        )
+        monkeypatch.setenv("DIRECT_URL", "postgresql://db/platform?schema=tenant")
+        engine = mocker.patch("backend.data.expert_workflow_lock._engine")
+        connection = engine.return_value.begin.return_value.__enter__.return_value
+        connection.execute.return_value.scalars.return_value = []
+
+        def immediate(coro):
+            coro.close()
+            if getattr(coro, "__name__", None) == "_installed_workflows":
+                return next(snapshots)
+            return ("owner-org", None)
+
+        mocker.patch("backend.executor.scheduler.run_async", side_effect=immediate)
+        persist = mocker.patch.object(scheduler, "_persist_schedule")
+        expected = {
+            "validation": "workflows changed",
+            "writing": "no longer active",
+            "sweeping": "schedules are changing",
+        }[removed]
+        with pytest.raises(ConflictError, match=expected):
+            scheduler.add_graph_execution_schedule(
+                user_id=USER,
+                graph_id="graph",
+                graph_version=1,
+                cron=CRON,
+                input_data={},
+                input_credentials={},
+                user_timezone="UTC",
+                expert_id="expert",
+            )
+        persist.assert_not_called()
+        assert owner.set.call_args.args[0] == f"expert:workflow-triggers:{USER}:expert"

@@ -52,6 +52,7 @@ from backend.api.features.experts.errors import (
     ExpertPodLimitReachedError,
     ExpertPodNameTakenError,
     ExpertPodNotFoundError,
+    ExpertScheduleCleanupError,
     ExpertTemplateNotFoundError,
     RaisedExpertLifetimeLimitExceededError,
 )
@@ -130,6 +131,7 @@ from backend.copilot.tools.skills import (
     invalidate_skills_index_cache,
     skill_name_key,
 )
+from backend.data.db import execute_raw_with_schema
 from backend.data.db import prisma as db_client
 from backend.data.db import query_raw_with_schema, transaction
 from backend.data.expert_access import (
@@ -156,6 +158,7 @@ from backend.data.expert_spend import (
     spend_now,
     window_end,
 )
+from backend.data.expert_workflow_lock import workflow_trigger_lock
 from backend.data.onboarding import complete_onboarding_step
 from backend.data.onboarding_steps import OnboardingStep
 from backend.data.tenancy import (
@@ -2845,12 +2848,44 @@ async def _install_marketplace_workflow(
     return _to_workflow_ref(row)
 
 
+# Scheduler time allowed for pausing a workflow's schedules on removal: one
+# listing plus a pause per schedule, in sequence.
+_REMOVAL_SWEEP_BUDGET = timedelta(seconds=300)
+
+
+async def _lock_installation(
+    tx: prisma.Prisma, row: prisma.models.ExpertWorkflow
+) -> None:
+    """Row-lock the installation, unchanged since removal read it.
+
+    A create or resume writes its job while holding a shared lock on this
+    row, so this also waits for any such write already under way."""
+    current = await query_raw_with_schema(
+        'SELECT id FROM {schema_prefix}"ExpertWorkflow" '
+        'WHERE id = $1 AND "expertId" = $2 '
+        'AND "scheduleId" IS NOT DISTINCT FROM $3::text FOR UPDATE',
+        row.id,
+        row.expertId,
+        row.scheduleId,
+        client=tx,
+    )
+    if not current:
+        raise ConflictError("Workflow changed during removal. Please retry.")
+
+
 async def remove_workflow(user_id: str, expert_id: str, workflow_id: str) -> list[str]:
     """Detach a workflow from a hired expert and stop its triggers.
 
     Returns the names of the triggers that were paused or deactivated, so the
     caller can say what it stopped. The library agent itself is left alone — it
-    is still the user's, and another expert may share it."""
+    is still the user's, and another expert may share it.
+
+    No scheduler call runs inside a database transaction. Under the expert's
+    lease, the workflow's schedules are paused first, then a short transaction
+    deactivates its webhooks and unlinks it. If that does not commit, the
+    pauses are undone and the workflow stays installed and running. Only once
+    it has committed is the install-time schedule, already paused, deleted.
+    """
     expert = await prisma.models.Expert.prisma().find_first(
         where={
             "id": expert_id,
@@ -2861,24 +2896,100 @@ async def remove_workflow(user_id: str, expert_id: str, workflow_id: str) -> lis
     if expert is None:
         raise ExpertNotFoundError(expert_id)
 
-    row = await prisma.models.ExpertWorkflow.prisma().find_first(
-        where={"id": workflow_id, "expertId": expert_id},
-        include={"LibraryAgent": True},
-    )
-    if row is None:
-        raise NotFoundError(f"Workflow #{workflow_id} not found on expert")
+    async with workflow_trigger_lock(user_id, expert_id) as lock:
+        # A delayed request must see the installation under the lease,
+        # before it can pause jobs belonging to a later installation.
+        row = await prisma.models.ExpertWorkflow.prisma().find_first(
+            where={"id": workflow_id, "expertId": expert_id},
+            include={"LibraryAgent": True},
+        )
+        if row is None:
+            raise NotFoundError(f"Workflow #{workflow_id} not found on expert")
+        graph_id = row.LibraryAgent.agentGraphId if row.LibraryAgent else None
 
-    if row.scheduleId:
-        await scheduling.delete_workflow_schedule(row.scheduleId, user_id, expert_id)
-    stopped: list[str] = []
-    if row.LibraryAgent is not None:
-        stopped = await scheduling.suspend_workflow_triggers(
+        # A create or resume whose lease expired mid-write still holds the
+        # installation's shared lock. Wait for it, so its job is listed below.
+        async with transaction() as tx:
+            await _lock_installation(tx, row)
+        if not await lock.refresh():
+            raise ConflictError("Workflow removal lost its lock. Please retry.")
+
+        paused: list[tuple[str, str, str | None]] = []
+        try:
+            try:
+                async with asyncio.timeout(_REMOVAL_SWEEP_BUDGET.total_seconds()):
+                    stopped = await scheduling.suspend_workflow_triggers(
+                        user_id,
+                        expert_id,
+                        graph_id,
+                        lock=lock,
+                        paused=paused,
+                        install_schedule_id=row.scheduleId,
+                    )
+            except TimeoutError as exc:
+                raise ExpertScheduleCleanupError(
+                    "The workflow's schedules could not be paused. Retry removal."
+                ) from exc
+            async with transaction() as tx:
+                await _lock_installation(tx, row)
+                # Holding the lease all along means no create or resume has
+                # written a job since the sweep listed them.
+                if not await lock.refresh():
+                    raise ConflictError("Workflow removal lost its lock. Please retry.")
+                if graph_id is not None:
+                    disabled = await query_raw_with_schema(
+                        'UPDATE {schema_prefix}"AgentPreset" '
+                        'SET "isActive" = FALSE, "updatedAt" = NOW() '
+                        'WHERE "expertId" = $1 AND "userId" = $2 '
+                        'AND "agentGraphId" = $3 AND NOT "isDeleted" AND "isActive" '
+                        "RETURNING name",
+                        expert_id,
+                        user_id,
+                        graph_id,
+                        client=tx,
+                    )
+                    # A re-hire must not turn these back on for a removed
+                    # workflow.
+                    await execute_raw_with_schema(
+                        'UPDATE {schema_prefix}"AgentPreset" '
+                        'SET "deactivatedByExpertArchive" = FALSE, '
+                        '"updatedAt" = NOW() '
+                        'WHERE "expertId" = $1 AND "userId" = $2 '
+                        'AND "agentGraphId" = $3 AND "deactivatedByExpertArchive"',
+                        expert_id,
+                        user_id,
+                        graph_id,
+                        client=tx,
+                    )
+                    stopped[:0] = [preset["name"] for preset in disabled]
+                await tx.expertworkflow.delete(where={"id": row.id})
+        except (Exception, asyncio.CancelledError):
+            # Cancellation can also interrupt the unlink. If the transaction
+            # committed but its reply was lost, never restart the removed jobs.
+            try:
+                if paused and await prisma.models.ExpertWorkflow.prisma().find_first(
+                    where={"id": row.id, "expertId": expert_id}
+                ):
+                    await scheduling.resume_paused_triggers(user_id, paused, lock=lock)
+            except Exception:
+                logger.exception("Could not verify workflow removal rollback")
+            raise
+
+    # The installation is gone. Its install-time schedule is already paused,
+    # so if this delete fails it lingers paused, attributed to the expert,
+    # and is logged by id.
+    install = next((entry for entry in paused if entry[0] == row.scheduleId), None)
+    if install is not None:
+        # Bound to the job removal paused: never a newer one under its id.
+        _, removal_id, generation = install
+        await scheduling.delete_workflow_schedule(
+            install[0],
             user_id,
             expert_id,
-            row.LibraryAgent.agentGraphId,
-            except_schedule_id=row.scheduleId,
+            removal_id=removal_id,
+            graph_id=graph_id,
+            generation=generation,
         )
-    await prisma.models.ExpertWorkflow.prisma().delete(where={"id": row.id})
     return stopped
 
 
