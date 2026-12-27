@@ -1,9 +1,21 @@
 """What the chat operations take and give back."""
 
-from typing import Annotated, Literal
+from collections.abc import Mapping
+from typing import Annotated, Any, Literal, Self
+from uuid import UUID
 
-from pydantic import BaseModel, Field, SkipValidation, StringConstraints
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SkipValidation,
+    StringConstraints,
+    ValidationInfo,
+    model_validator,
+)
 
+from backend.copilot.chat_client import ChatClient
 from backend.copilot.config import CopilotLlmAuthProvider, CopilotLLMModel
 from backend.copilot.model import AutopilotMode, ChatSession, ChatSessionInfo
 from backend.util.text_limits import MAX_URL_LENGTH, IDText
@@ -18,17 +30,128 @@ class ChatScope(BaseModel):
     team_id: str | None = None
 
 
+# Passed by ChatCaller's own constructors only, so a caller can't be built,
+# or copied, without saying which kind it is.
+_BUILT_BY = object()
+
+
 class ChatCaller(ChatScope):
     """The signed-in user an operation acts for, and where they act from.
 
-    A new chat belongs to ``organization_id`` and ``team_id``. A message goes
-    only to a chat in that workspace, and runs where its chat belongs.
-    ``impersonated`` marks an admin acting as the user; the turn's analytics
-    say so.
+    Built from the request's authentication, with :meth:`web` for AutoGPT's
+    own apps or :meth:`app` for an outside app and the credential it
+    connected with; constructed any other way it is refused. A new chat
+    belongs to ``organization_id`` and ``team_id``. A message goes only to a
+    chat in that workspace, and runs where its chat belongs. ``impersonated``
+    marks an admin acting as the user; the turn's analytics say so.
+    ``client`` is the outside app the user acts through, None in AutoGPT's
+    own apps.
     """
 
-    user_id: str
+    model_config = ConfigDict(frozen=True)
+
+    user_id: str = Field(min_length=1)
+    organization_id: str = Field(min_length=1)
     impersonated: bool = False
+    client: ChatClient | None = None
+
+    @classmethod
+    def web(
+        cls,
+        user_id: str,
+        organization_id: str,
+        team_id: str | None = None,
+        *,
+        impersonated: bool = False,
+    ) -> Self:
+        """The person signed in to AutoGPT's own app, or an admin acting as
+        them (*impersonated*)."""
+        return cls._built(
+            "web",
+            user_id=user_id,
+            organization_id=organization_id,
+            team_id=team_id,
+            impersonated=impersonated,
+        )
+
+    @classmethod
+    def app(
+        cls,
+        user_id: str,
+        organization_id: str,
+        team_id: str | None,
+        client: ChatClient,
+    ) -> Self:
+        """The person, acting through the outside app *client*, in the
+        workspace the app's credential acts in."""
+        return cls._built(
+            "app",
+            user_id=user_id,
+            organization_id=organization_id,
+            team_id=team_id,
+            client=client,
+        )
+
+    @classmethod
+    def _built(cls, kind: Literal["web", "app"], **fields: Any) -> Self:
+        return cls.model_validate(fields, context={"built_by": _BUILT_BY, "kind": kind})
+
+    @classmethod
+    def model_construct(
+        cls, _fields_set: set[str] | None = None, **values: Any
+    ) -> Self:
+        """Refused: a caller is checked as it is built."""
+        raise TypeError("Build a ChatCaller with ChatCaller.web or ChatCaller.app")
+
+    def copy(
+        self,
+        *,
+        include: Any = None,
+        exclude: Any = None,
+        update: dict[str, Any] | None = None,
+        deep: bool = False,
+    ) -> Self:
+        """Refused: pydantic's old copy skips the checks :meth:`model_copy`
+        makes."""
+        raise TypeError("Copy a ChatCaller with model_copy")
+
+    def model_copy(
+        self, *, update: Mapping[str, Any] | None = None, deep: bool = False
+    ) -> Self:
+        """A copy acts for the same person, as the same kind of caller (the
+        same outside app, or AutoGPT's own), and is checked as a new caller
+        is. AutoGPT's own caller may move where it acts from; an outside
+        app's stays in the workspace its credential acts in. Always a new
+        caller that shares nothing with this one, so *deep* changes nothing."""
+        changes = dict(update or {})
+        if changes.pop("user_id", self.user_id) != self.user_id:
+            raise ValueError("A copy of a ChatCaller acts for the same user")
+        if changes.pop("client", self.client) != self.client:
+            raise ValueError("A copy of a ChatCaller is the same kind of caller")
+        if self.client is not None and (
+            changes.get("organization_id", self.organization_id) != self.organization_id
+            or changes.get("team_id", self.team_id) != self.team_id
+        ):
+            raise ValueError("An outside app's caller acts in its own workspace")
+        return self._built(
+            "web" if self.client is None else "app",
+            **{**self.model_dump(), **changes},
+        )
+
+    @model_validator(mode="after")
+    def _built_as_a_kind(self, info: ValidationInfo) -> Self:
+        context = info.context or {}
+        if context.get("built_by") is not _BUILT_BY:
+            raise ValueError("Build a ChatCaller with ChatCaller.web or ChatCaller.app")
+        # Without its app an outside app's caller would be taken for
+        # AutoGPT's own, which no outside rule holds.
+        if (context.get("kind") == "app") != (self.client is not None):
+            raise ValueError("An outside app's caller names its app, and only it")
+        # Acting as a user is an admin's tool in AutoGPT's own app; an
+        # outside app only ever acts for the person who connected it.
+        if self.client is not None and self.impersonated:
+            raise ValueError("An outside app's caller is never impersonated")
+        return self
 
 
 # {url: str, content: str}: the page the user attached.
@@ -123,18 +246,24 @@ class ChatRoute(BaseModel):
     credential_id: str | None = None
 
 
+def _as_uuid(value: str) -> str:
+    """*value*, which must be a UUID, written as UUIDs are."""
+    return str(UUID(value))
+
+
 class NewChat(BaseModel):
-    """A chat to start in the cloud."""
+    """A chat to start in the cloud, on the connection
+    :func:`~backend.copilot.chats.start.prepare_new_chat` resolved for it."""
 
     expert_id: str | None = None
     # Names the chat up front, so a retried start adopts the chat its first
-    # attempt made.
-    chat_id: str | None = None
+    # attempt made. A UUID only, written as UUIDs are: the id keys the chat's
+    # row, its Redis keys and its working folder.
+    chat_id: Annotated[str, AfterValidator(_as_uuid)] | None = None
     dry_run: bool = False
     # Unset, the chat starts on the expert's default mode, or the platform's.
+    # An outside app may only ask for that mode or a stricter one.
     autopilot_mode: AutopilotMode | None = None
-    # Unset, the chat runs on the user's default connection.
-    route: ChatRoute | None = None
 
 
 class StartedChat(BaseModel):

@@ -1,4 +1,4 @@
-"""The one plan check of every chat entry point (``admission.py``).
+"""The one plan check of every chat entry point (``plan.py``).
 
 A chat that passes no paywall, on the person's own AI connection or an
 onboarding interview, is still refused once its organization's plan has
@@ -13,13 +13,15 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_mock
+from fastapi import HTTPException
 
-from backend.api.features.chat import admission
+from backend.copilot.chats import plan
+from backend.copilot.chats.refusals import ChatRefusal
 
 # Modules are named by their path in the ``backend`` package.
-_BACKEND = pathlib.Path(admission.__file__).parents[3]
+_BACKEND = pathlib.Path(plan.__file__).parents[2]
 _CHAT_FOLDERS = ("api/features/chat", "copilot/chats")
-_HELPER = "api/features/chat/admission.py"
+_HELPER = "copilot/chats/plan.py"
 _GATES = frozenset(
     {"enforce_entitlement", "refuse_if_org_plan_ended", "require_entitlement"}
 )
@@ -49,10 +51,10 @@ async def test_each_chat_passes_the_paywall_or_the_plan_ended_gate(
     paywall_asked: bool,
     plan_asked: bool,
 ):
-    paywall = mocker.patch.object(admission, "enforce_entitlement", AsyncMock())
-    plan_ended = mocker.patch.object(admission, "refuse_if_org_plan_ended", AsyncMock())
+    paywall = mocker.patch.object(plan, "enforce_entitlement", AsyncMock())
+    plan_ended = mocker.patch.object(plan, "refuse_if_org_plan_ended", AsyncMock())
 
-    await admission.admit_chat_turn(
+    await plan.admit_chat_turn(
         "user-1",
         "chat-org",
         route=route,
@@ -126,6 +128,34 @@ def _parsed(module: str) -> ast.Module:
 
 
 @pytest.mark.parametrize(
+    "status, code",
+    [
+        (402, "plan_required"),
+        (403, "organization_not_available"),
+        (503, "temporarily_unavailable"),
+    ],
+)
+async def test_a_plan_checks_http_refusal_keeps_a_code_for_its_status(
+    mocker: pytest_mock.MockerFixture, status: int, code: str
+):
+    """The plan check answers some refusals as HTTP errors: each keeps the
+    web's answer and gets the code its status means."""
+    refusal = HTTPException(status_code=status, detail="As the paywall says")
+    mocker.patch.object(plan, "enforce_entitlement", AsyncMock(side_effect=refusal))
+
+    with pytest.raises(ChatRefusal) as refused:
+        await plan.admit_chat_turn(
+            "user-1", "chat-org", route="platform", action="send messages"
+        )
+
+    assert (refused.value.code, refused.value.status_code, refused.value.detail) == (
+        code,
+        status,
+        "As the paywall says",
+    )
+
+
+@pytest.mark.parametrize(
     "module", [name for name in _chat_modules() if name not in _GATES_OF_THEIR_OWN]
 )
 def test_no_chat_module_gates_a_turn_itself(module: str):
@@ -136,7 +166,7 @@ def test_no_chat_module_gates_a_turn_itself(module: str):
 
     assert not gated, (
         f"{module} uses {sorted(gated)} itself; admit a chat turn with "
-        "admission.admit_chat_turn, or say in _GATES_OF_THEIR_OWN why it is "
+        "plan.admit_chat_turn, or say in _GATES_OF_THEIR_OWN why it is "
         "no chat turn"
     )
 
@@ -193,7 +223,7 @@ def test_no_chat_module_calls_the_paywall_itself(module: str):
 
     assert not used, (
         f"{module} uses {used} outside a route dependency; admit a chat turn "
-        "with admission.admit_chat_turn, or say in _PAYWALL_READS why the "
+        "with plan.admit_chat_turn, or say in _PAYWALL_READS why the "
         "function gates nothing"
     )
 

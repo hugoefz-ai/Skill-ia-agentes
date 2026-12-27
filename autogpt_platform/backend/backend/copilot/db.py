@@ -1188,6 +1188,9 @@ def exclude_onboarding_interview_sql(column: str = "metadata") -> str:
 
 _EXCLUDE_ONBOARDING_INTERVIEW_SQL = exclude_onboarding_interview_sql()
 
+# A chat made in AutoGPT's own apps: no outside app is stamped on it.
+_MADE_IN_AUTOGPT_SQL = "(metadata->>'client' IS NULL)"
+
 
 async def get_user_chat_sessions(
     user_id: str,
@@ -1204,6 +1207,7 @@ async def get_user_chat_sessions(
     pinned: bool | None = None,
     experts_elsewhere: dict[str, str | None] | None = None,
     without_team_experts: bool = False,
+    made_in_autogpt: bool = False,
 ) -> list[ChatSessionInfo]:
     """Get chat sessions for a user, ordered by most recent.
 
@@ -1237,6 +1241,9 @@ async def get_user_chat_sessions(
 
     ``without_team_experts`` leaves out those with an expert a team owns, also
     once that is gone.
+
+    ``made_in_autogpt`` keeps only the chats made in AutoGPT's own apps,
+    leaving out those an outside app made (``metadata.client``).
     """
     where, params = _visible_sessions_where(
         user_id,
@@ -1250,6 +1257,7 @@ async def get_user_chat_sessions(
         pinned=pinned,
         experts_elsewhere=experts_elsewhere,
         without_team_experts=without_team_experts,
+        made_in_autogpt=made_in_autogpt,
     )
     params.extend((limit, offset))
     # "id" breaks ties: without a total order, LIMIT/OFFSET paging can skip or
@@ -1303,6 +1311,7 @@ async def get_user_session_count(
     expert_id: str | None = None,
     autopilot_only: bool = False,
     pinned: bool | None = None,
+    made_in_autogpt: bool = False,
 ) -> int:
     """Get the total number of chat sessions for a user.
 
@@ -1318,6 +1327,7 @@ async def get_user_session_count(
         expert_id=expert_id,
         autopilot_only=autopilot_only,
         pinned=pinned,
+        made_in_autogpt=made_in_autogpt,
     )
     rows = await db.query_raw_with_schema(
         'SELECT COUNT(*)::int AS "count" FROM {schema_prefix}"ChatSession" WHERE '
@@ -1400,6 +1410,7 @@ def _visible_sessions_where(
     pinned: bool | None = None,
     experts_elsewhere: dict[str, str | None] | None = None,
     without_team_experts: bool = False,
+    made_in_autogpt: bool = False,
 ) -> tuple[str, list[Any]]:
     """The WHERE clause, and its parameters, for the sessions a user sees in
     lists. The session list, its count and the grouped read all build theirs
@@ -1464,6 +1475,8 @@ def _visible_sessions_where(
         conditions.append(
             _PINNED_FOR_VIEWER_SQL if pinned else f"NOT {_PINNED_FOR_VIEWER_SQL}"
         )
+    if made_in_autogpt:
+        conditions.append(_MADE_IN_AUTOGPT_SQL)
     return " AND ".join(conditions), params
 
 

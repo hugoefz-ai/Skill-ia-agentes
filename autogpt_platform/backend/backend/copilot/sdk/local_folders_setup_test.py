@@ -102,7 +102,7 @@ def restored():
     with (
         patch("backend.copilot.sdk.service.get_shim_manager", return_value=manager),
         patch(
-            "backend.copilot.sdk.service.is_feature_enabled",
+            "backend.copilot.tools.local_pc_reach.is_feature_enabled",
             new_callable=AsyncMock,
             return_value=True,
         ),

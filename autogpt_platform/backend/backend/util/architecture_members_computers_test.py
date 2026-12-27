@@ -23,7 +23,9 @@ _WAYS = frozenset(
     {
         "activate_machine_session",
         "attach_machine_session",
+        "chat_computer_connected",
         "detach_machine_session",
+        "find_chat_channel",
         "get_local_pc_relay",
         "get_machine_presence",
         "get_shim_manager",
@@ -33,6 +35,9 @@ _WAYS = frozenset(
     }
 )
 _MAKE_THEM = "copilot/tools/local_pc_"
+# Reads what those make, for the turn and for the check before a message is
+# taken, so it is scanned like any other module.
+_READS_THEM = "copilot/tools/local_pc_reach.py"
 _ASKING = frozenset(
     {
         "organization_rule",
@@ -46,6 +51,10 @@ _ASKING = frozenset(
 
 _LETS_GO = "only lets go of the computer"
 _THE_PERSONS = "the computer's connection is its person's, not an organization's"
+_ONLY_SEES_IT_CONNECTED = (
+    "only reads whether the chat's computer is connected, to turn a message away "
+    "before it is stored; the turn asks before it reaches the computer"
+)
 _NEED_NOT_ASK = {
     ("api/features/chat/routes.py", "_best_effort_close_folder_channel"): _LETS_GO,
     ("api/features/chat/routes.py", "_best_effort_detach_local_session"): _LETS_GO,
@@ -59,6 +68,14 @@ _NEED_NOT_ASK = {
     ("api/features/local_executor/websocket.py", "local_executor_ws"): _THE_PERSONS,
     ("api/features/oauth.py", "_push_shim_revocation"): _THE_PERSONS,
     ("copilot/sdk/service.py", "_detach_turn_local_executor_unshielded"): _LETS_GO,
+    (
+        "copilot/chats/admission.py",
+        "refuse_disconnected_computer",
+    ): _ONLY_SEES_IT_CONNECTED,
+    (
+        "copilot/tools/local_pc_reach.py",
+        "chat_computer_connected",
+    ): _ONLY_SEES_IT_CONNECTED,
 }
 
 
@@ -110,6 +127,12 @@ async def shared(chat):
 
 async def nobody_calls(chat):
     await get_machine_presence(chat)
+
+async def reads_the_channel(chat):
+    await find_chat_channel(chat.id, chat.target, manager=chat.manager)
+
+async def reads_whether_it_is_connected(chat):
+    await chat_computer_connected(chat.id, chat.user_id, chat.target)
 """
         )
     )
@@ -120,7 +143,13 @@ async def nobody_calls(chat):
         if called & _WAYS
     }
 
-    assert asked == {"helper": True, "shared": False, "nobody_calls": False}
+    assert asked == {
+        "helper": True,
+        "shared": False,
+        "nobody_calls": False,
+        "reads_the_channel": False,
+        "reads_whether_it_is_connected": False,
+    }
 
 
 def _is_asked_first(
@@ -143,7 +172,8 @@ def _is_asked_first(
 def _calls_by_function() -> Iterator[tuple[str, dict[str, set[str]]]]:
     for py in _iter_backend_py_files():
         path = py.relative_to(BACKEND_ROOT).as_posix()
-        if path.startswith(_MAKE_THEM) or py.name == "conftest.py":
+        made_there = path.startswith(_MAKE_THEM) and path != _READS_THEM
+        if made_there or py.name == "conftest.py":
             continue
         if py.name.endswith(("_test.py", "_test_support.py")):
             continue

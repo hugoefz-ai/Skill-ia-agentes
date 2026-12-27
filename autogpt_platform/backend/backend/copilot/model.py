@@ -46,6 +46,7 @@ from backend.data.db_accessors import (
     team_expert_chats_db,
 )
 from backend.data.graph import GraphSettings
+from backend.data.personal_scope import canonical_personal_scope
 from backend.data.redis_client import get_redis_async
 from backend.data.tenancy import has_live_resource_access, live_resource_access_barrier
 from backend.integrations.expert_connections import team_expert_actor
@@ -61,6 +62,7 @@ from backend.util.exceptions import (
 from backend.util.feature_flag import Flag, is_feature_enabled
 
 from .autopilot_mode import DEFAULT_MODE, AutopilotMode, kept_to_the_teams
+from .chat_client import ChatClient
 from .config import ChatConfig, CopilotLlmAuthProvider
 from .duplicate_message_id import is_duplicate_chat_message_id_error
 from .expert_kickoff import is_hidden_chat_message
@@ -271,6 +273,10 @@ class ChatSessionMetadata(BaseModel):
     # falls — see ``blocks/autopilot.py`` (legacy resumes) and
     # ``autopilot_session_guard`` (legacy cannot staff).
     origin: ChatSessionOrigin | None = None
+    # The outside app that started the chat, through AutoGPT's MCP server or
+    # API; None for a chat started in AutoGPT. Its chats are ``interactive``,
+    # as the person's own are. Set once, at creation.
+    client: ChatClient | None = None
     # The chat's approval mode; None means the default (``copilot/gate``).
     autopilot_mode: AutopilotMode | None = None
     # The looser one it had until those who manage its expert, a team's, set a
@@ -907,6 +913,7 @@ class ChatSession(ChatSessionInfo):
         handed_off_from_expert_id: str | None = None,
         autopilot_mode: AutopilotMode | None = None,
         text_only_result: bool = False,
+        client: ChatClient | None = None,
     ) -> Self:
         return cls(
             session_id=session_id or str(uuid.uuid4()),
@@ -930,6 +937,7 @@ class ChatSession(ChatSessionInfo):
                 handed_off_from_expert_id=handed_off_from_expert_id,
                 autopilot_mode=autopilot_mode,
                 text_only_result=text_only_result,
+                client=client,
             ),
             organization_id=organization_id,
             team_id=team_id,
@@ -2025,6 +2033,7 @@ async def create_chat_session(
     autopilot_mode: AutopilotMode | None = None,
     inherited_autopilot_mode: AutopilotMode | None = None,
     text_only_result: bool = False,
+    client: ChatClient | None = None,
 ) -> ChatSession:
     """Create a new chat session and persist it.
 
@@ -2060,6 +2069,8 @@ async def create_chat_session(
             target expert (``gate.child_autopilot_mode``). Stored
             as-is: it is a constraint rather than a pick, so the flag does
             not drop it and the expert is not read a second time.
+        client: The outside app starting the chat, through AutoGPT's MCP
+            server or API; None in AutoGPT's own apps.
 
     Returns:
         The session as the database stores it, which a resend of the write,
@@ -2114,6 +2125,7 @@ async def create_chat_session(
         handed_off_from_expert_id=handed_off_from_expert_id,
         autopilot_mode=autopilot_mode,
         text_only_result=text_only_result,
+        client=client,
     )
     session.metadata.team_expert = team_expert is not None
 
@@ -2217,7 +2229,9 @@ async def get_or_create_expert_kickoff_session(
     """Atomically create or adopt the canonical expert kickoff session.
 
     ``autopilot_mode`` only shapes a session created here; an adopted
-    kickoff keeps the mode it already has.
+    kickoff keeps the mode it already has. The kickoff is a chat of
+    AutoGPT's own apps: an outside app's chats with the expert are the
+    app's, and never adopted here.
     """
     sessions, _ = await get_user_sessions(
         user_id,
@@ -2226,25 +2240,16 @@ async def get_or_create_expert_kickoff_session(
         team_id=team_id,
         expert_id=expert_id,
         pinned_first=False,
+        made_in_autogpt=True,
     )
     if sessions:
         existing = await get_chat_session(sessions[0].session_id, user_id)
         if existing is not None:
             return existing
 
-    session_id = expert_kickoff_session_id(user_id, expert_id, organization_id)
-    existing = await get_chat_session(session_id, user_id)
-    # Resetting the expert archived that thread. The next kickoff gets an id
-    # derived from it and its archive time: still the same id for every
-    # browser racing to start it, and a new one after each reset.
-    while existing is not None and existing.archived_at is not None:
-        session_id = str(
-            uuid.uuid5(
-                _EXPERT_KICKOFF_SESSION_NAMESPACE,
-                f"{session_id}:{existing.archived_at.isoformat()}",
-            )
-        )
-        existing = await get_chat_session(session_id, user_id)
+    session_id, existing = await _kickoff_id(
+        user_id, expert_kickoff_session_id(user_id, expert_id, organization_id)
+    )
     if existing is not None:
         return existing
 
@@ -2264,9 +2269,74 @@ async def get_or_create_expert_kickoff_session(
         # Another browser started this kickoff first, with its own settings,
         # which the adopted kickoff keeps.
         existing = await get_chat_session(session_id, user_id)
-        if existing is not None and existing.expert_id == expert_id:
+        if (
+            existing is not None
+            and existing.expert_id == expert_id
+            and existing.metadata.client is None
+        ):
             return existing
         raise
+
+
+# Why a kickoff id held by a chat that isn't the person's own is passed over.
+_SOMEONE_ELSES = "someone-else"
+_AN_OUTSIDE_APPS = "outside-app"
+# How many kickoff ids such chats hold, each derived from the one before, a
+# kickoff looks past before it takes a fresh one. The person's own threads of
+# a reset expert don't count: each reset adds one.
+_KICKOFF_IDS_LOOKED_AT = 8
+
+
+async def _kickoff_id(user_id: str, session_id: str) -> tuple[str, ChatSession | None]:
+    """The id the kickoff is made under, starting from the canonical
+    *session_id*, and the person's kickoff already under it, if any.
+
+    An id another chat holds is passed over: the person's thread of a reset
+    expert (archived), a chat an outside app made, or anyone else's chat.
+    The next id is derived from the one passed over and why, so it is still
+    the same id for every browser racing to start the kickoff, and a new one
+    after each reset, however many. Past :data:`_KICKOFF_IDS_LOOKED_AT` ids
+    that someone else's chats or an app's hold, it is a fresh one."""
+    held_by_others = 0
+    while True:
+        held = await get_chat_session_metadata(session_id)
+        if held is None:
+            return session_id, None
+        passed_over_because = _passed_over_because(held, user_id)
+        if passed_over_because is None:
+            return session_id, await get_chat_session(session_id, user_id)
+        if passed_over_because in (_SOMEONE_ELSES, _AN_OUTSIDE_APPS):
+            held_by_others += 1
+            if held_by_others == _KICKOFF_IDS_LOOKED_AT:
+                logger.warning(
+                    f"The expert kickoff for user {user_id} passed over "
+                    f"{held_by_others} ids other chats hold, so it takes a fresh id"
+                )
+                return str(uuid.uuid4()), None
+        session_id = kickoff_id_after(session_id, passed_over_because)
+
+
+def kickoff_id_after(session_id: str, passed_over_because: str) -> str:
+    """The kickoff id tried after *session_id*, passed over for
+    *passed_over_because*."""
+    return str(
+        uuid.uuid5(
+            _EXPERT_KICKOFF_SESSION_NAMESPACE, f"{session_id}:{passed_over_because}"
+        )
+    )
+
+
+def _passed_over_because(held: ChatSessionInfo, user_id: str) -> str | None:
+    """Why a kickoff id a chat holds is passed over: the archive time of the
+    person's thread of a reset expert, an outside app made the chat, or it is
+    someone else's. None when it is the person's kickoff to adopt."""
+    if held.user_id != user_id:
+        return _SOMEONE_ELSES
+    if held.archived_at is not None:
+        return held.archived_at.isoformat()
+    if held.metadata.client is not None:
+        return _AN_OUTSIDE_APPS
+    return None
 
 
 class SessionIdConflictError(Exception):
@@ -2284,6 +2354,7 @@ async def get_or_create_client_chat_session(
     llm_credential_id: str | None = None,
     expert_id: str | None = None,
     autopilot_mode: AutopilotMode | None = None,
+    client: ChatClient | None = None,
 ) -> ChatSession:
     """Create the session the client named, or adopt it on a retry.
 
@@ -2294,13 +2365,16 @@ async def get_or_create_client_chat_session(
 
     ``autopilot_mode`` only shapes a session created here; an adopted one
     keeps the mode it started on, even if the expert's default changed since.
+    ``client`` is the outside app making the chat, None in AutoGPT's own
+    apps: each adopts only a chat its own kind of caller made.
 
     Raises:
         SessionIdConflictError: the id belongs to another user's session, or
             to one this create could not have made: another expert, another
-            organization or team, or a builder-bound session. A create that
-            races another for the id, and loses, is refused on any setting
-            the two differ in (`create_chat_session`).
+            organization or team, a builder-bound session, or one another
+            app's connection, or AutoGPT's own app, made. A create that races
+            another for the id, and loses, is refused on any setting the two
+            differ in (`create_chat_session`).
     """
     existing = await get_chat_session(session_id, user_id)
     if existing is None:
@@ -2315,6 +2389,7 @@ async def get_or_create_client_chat_session(
                 llm_credential_id=llm_credential_id,
                 expert_id=expert_id,
                 autopilot_mode=autopilot_mode,
+                client=client,
             )
         except DatabaseError:
             existing = await get_chat_session(session_id, user_id)
@@ -2322,12 +2397,16 @@ async def get_or_create_client_chat_session(
                 if await get_chat_session(session_id) is not None:
                     raise SessionIdConflictError(session_id)
                 raise
+    # Compared as the database stores the scope: a personal organization's
+    # home is its default team. Any other scope is compared as it is named.
+    stored_org, stored_team = await canonical_personal_scope(organization_id, team_id)
     if not _client_session_in_scope(
         existing,
-        organization_id=organization_id,
-        team_id=team_id,
+        organization_id=stored_org,
+        team_id=stored_team,
         expert_id=expert_id,
         execution_kind="cloud",
+        client=client,
     ):
         raise SessionIdConflictError(session_id)
     return existing
@@ -2369,6 +2448,7 @@ async def get_adoptable_local_client_chat_session(
             team_id=team_id,
             expert_id=expert_id,
             execution_kind="local",
+            client=None,
         )
         or target.kind != "local"
         or target.machine_id != machine_id
@@ -2385,6 +2465,7 @@ def _client_session_in_scope(
     team_id: str | None,
     expert_id: str | None,
     execution_kind: Literal["cloud", "local"],
+    client: ChatClient | None,
 ) -> bool:
     """Whether a create with these arguments could have made *session*.
 
@@ -2392,11 +2473,19 @@ def _client_session_in_scope(
     external platform, delegation or handoff, so a session that has any of
     those came from another path and is never adopted. An expert session's
     tenancy comes from the expert (``create_chat_session`` pins it to the
-    owner's private tenancy), so the expert match covers it. Execution
-    locality is fixed at creation, so a Cloud create never adopts a Local PC
-    session or the other way round.
+    owner's private tenancy): in AutoGPT's own apps the expert match covers
+    it, and an outside app's create, which starts chats only with experts of
+    the workspace its credential acts in, adopts one only in that workspace
+    (its organization, and its team when the credential names one).
+    Execution locality is fixed at creation, so a Cloud create never adopts a
+    Local PC session or the other way round. A create adopts only a chat its
+    own kind of caller made: AutoGPT's own apps never adopt an outside app's
+    chat, and an outside app adopts only a chat its own connection
+    (*client*'s kind and credential) made.
     """
     metadata = session.metadata
+    if not _made_by(metadata.client, client):
+        return False
     if (
         session.expert_id != expert_id
         or metadata.execution_target.kind != execution_kind
@@ -2408,9 +2497,22 @@ def _client_session_in_scope(
         or metadata.handed_off_from_expert_id
     ):
         return False
-    if expert_id is not None:
+    if expert_id is None:
+        return session.organization_id == organization_id and session.team_id == team_id
+    if client is None:
         return True
-    return session.organization_id == organization_id and session.team_id == team_id
+    return session.organization_id == organization_id and (
+        team_id is None or session.team_id == team_id
+    )
+
+
+def _made_by(maker: ChatClient | None, client: ChatClient | None) -> bool:
+    """Whether a chat the app *maker* made (None: AutoGPT's own apps) is one
+    a create by *client* could have made: the same kind of credential, and
+    the same one."""
+    if maker is None or client is None:
+        return maker is client
+    return maker.kind == client.kind and maker.credential_id == client.credential_id
 
 
 def _library_agent_matches_scope(
@@ -2558,6 +2660,7 @@ async def get_user_sessions(
     pinned_first: bool = True,
     autopilot_only: bool = False,
     pinned: bool | None = None,
+    made_in_autogpt: bool = False,
 ) -> tuple[list[ChatSessionInfo], int]:
     """Get chat sessions for a user from the database with total count.
 
@@ -2568,6 +2671,7 @@ async def get_user_sessions(
     ``expert_id`` restricts the listing to sessions scoped to that expert,
     ``autopilot_only`` to Otto's own sessions (no expert). ``pinned`` keeps
     only pinned (``True``) or only unpinned (``False``) sessions.
+    ``made_in_autogpt`` leaves out the chats an outside app made.
 
     Returns:
         A tuple of (sessions, total_count) where total_count is the overall
@@ -2587,6 +2691,7 @@ async def get_user_sessions(
             autopilot_only=autopilot_only,
             pinned_first=pinned_first,
             pinned=pinned,
+            made_in_autogpt=made_in_autogpt,
         ),
         db.get_user_session_count(
             user_id,
@@ -2596,6 +2701,7 @@ async def get_user_sessions(
             expert_id=expert_id,
             autopilot_only=autopilot_only,
             pinned=pinned,
+            made_in_autogpt=made_in_autogpt,
         ),
     )
 
